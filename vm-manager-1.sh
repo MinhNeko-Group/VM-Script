@@ -803,18 +803,28 @@ load_vm_config() {
 }
 
 save_vm_config() {
-    mkdir -p -- "$VM_DIR"
     local f="$VM_DIR/$VM_NAME.conf" tmp k encoded
     local -a keys=(VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME DISK_SIZE MEMORY CPUS SSH_PORT GUI_MODE PORT_FORWARDS IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE)
-    tmp=$(mktemp "$VM_DIR/.$VM_NAME.conf.XXXXXX") || return 1
-    chmod 600 -- "$tmp"
-    printf 'FORMAT=base64-v1\n' > "$tmp"
+    mkdir -p -- "$VM_DIR" || { print_status "ERROR" "Cannot create VM config directory: $VM_DIR"; return 1; }
+    tmp=$(mktemp "$VM_DIR/.$VM_NAME.conf.XXXXXX") || { print_status "ERROR" "Cannot create temporary VM config file."; return 1; }
+    if ! chmod 600 -- "$tmp" || ! printf 'FORMAT=base64-v1\n' > "$tmp"; then
+        rm -f -- "$tmp"
+        print_status "ERROR" "Cannot initialize temporary VM config file."
+        return 1
+    fi
     for k in "${keys[@]}"; do
-        encoded=$(printf '%s' "${!k:-}" | base64 | tr -d '\n')
-        printf '%s=%s\n' "$k" "$encoded" >> "$tmp"
+        encoded=$(printf '%s' "${!k:-}" | base64 | tr -d '\n') || { rm -f -- "$tmp"; return 1; }
+        if ! printf '%s=%s\n' "$k" "$encoded" >> "$tmp"; then
+            rm -f -- "$tmp"
+            print_status "ERROR" "Cannot write VM config field $k."
+            return 1
+        fi
     done
-    mv -f -- "$tmp" "$f"
-    chmod 600 -- "$f"
+    if ! mv -f -- "$tmp" "$f"; then
+        rm -f -- "$tmp"
+        print_status "ERROR" "Cannot replace VM config file: $f"
+        return 1
+    fi
     print_status "SUCCESS" "💾 Configuration saved to $f"
 }
 
@@ -1688,9 +1698,9 @@ start_vm() {
             return 1
         fi
     fi
-    local t0=$SECONDS rc=0
+    local rc=0
     launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
-    if (( rc != 0 )) && $gpu3d_enabled && (( SECONDS - t0 < 15 )); then
+    if (( rc != 0 )) && $gpu3d_enabled; then
         print_status "WARN" "VirGL/OpenGL startup failed — retrying with the 2D virtio-gpu-pci device"
         local -a gpu_fallback_cmd=()
         local gpu_arg
@@ -1703,10 +1713,9 @@ start_vm() {
         gpu3d_enabled=false
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
-        t0=$SECONDS
         launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
-    if (( rc != 0 )) && [[ "$accel" == "kvm" ]] && (( SECONDS - t0 < 15 )); then
+    if (( rc != 0 )) && [[ "$accel" == "kvm" ]]; then
         print_status "WARN" "⚠️  QEMU failed to start with KVM — retrying with TCG (software emulation)"
         local -a tcg_cmd=()
         local el prev=""
@@ -1727,10 +1736,9 @@ start_vm() {
         fi
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
-        t0=$SECONDS
         launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
-    if (( rc != 0 )) && [[ "$accel" == "tcg" && "$tcg_threads" == "multi" ]] && (( SECONDS - t0 < 15 )); then
+    if (( rc != 0 )) && [[ "$accel" == "tcg" && "$tcg_threads" == "multi" ]]; then
         print_status "WARN" "QEMU could not initialize multi-threaded TCG; retrying with single-threaded TCG."
         local -a single_tcg_cmd=()
         local el prev=""
@@ -1743,10 +1751,9 @@ start_vm() {
         tcg_threads=single
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
-        t0=$SECONDS
         launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
-    if (( rc != 0 )) && [[ "$accel" == "tcg" && "$tcg_threads" == "single" ]] && (( SECONDS - t0 < 15 )); then
+    if (( rc != 0 )) && [[ "$accel" == "tcg" && "$tcg_threads" == "single" ]]; then
         print_status "WARN" "QEMU does not support the TCG thread property; retrying with its default TCG mode."
         local -a default_tcg_cmd=()
         local el prev=""
@@ -1759,7 +1766,6 @@ start_vm() {
         tcg_threads=plain
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
-        t0=$SECONDS
         launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
     if (( rc != 0 )); then
