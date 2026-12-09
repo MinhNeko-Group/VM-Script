@@ -1568,9 +1568,13 @@ start_vm() {
         fi
     fi
 
-    # patch conf
-    conf_set "$VM_DIR/$vm_name.conf" ACCEL     "$accel"
-    conf_set "$VM_DIR/$vm_name.conf" CPU_MODEL "$cpu_model"
+    # Persist the selected accelerator and matching CPU model together.
+    ACCEL=$accel
+    CPU_MODEL=$cpu_model
+    if ! save_vm_config; then
+        print_status "ERROR" "Could not save the selected accelerator and CPU model; refusing to start the VM."
+        return 1
+    fi
     print_status "INFO" "💾 Patched conf: ACCEL=$accel  CPU_MODEL=$cpu_model"
 
     # ensure raw
@@ -1715,8 +1719,12 @@ start_vm() {
         qemu_cmd=( "${tcg_cmd[@]}" )
         use_cpulimit=false
         accel=tcg
-        conf_set "$VM_DIR/$vm_name.conf" ACCEL "tcg"
-        conf_set "$VM_DIR/$vm_name.conf" CPU_MODEL "max"
+        ACCEL=tcg
+        CPU_MODEL=max
+        if ! save_vm_config; then
+            print_status "ERROR" "Could not save the TCG fallback configuration; refusing to start the VM."
+            return 1
+        fi
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
         t0=$SECONDS
