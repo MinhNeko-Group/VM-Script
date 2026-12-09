@@ -27,11 +27,11 @@ fi
 
 # ── OS catalogue ──────────────────────────────────────────────────────────────
 declare -A OS_OPTIONS=(
-    ["Ubuntu 24.04 LTS"]="ubuntu|noble|https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img|ubuntu-vm|ubuntu|ubuntu123"
-    ["Ubuntu 22.04 LTS"]="ubuntu|jammy|https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img|ubuntu-vm|ubuntu|ubuntu123"
+    ["Ubuntu 24.04 LTS"]="ubuntu|noble|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/ubuntu-24.04-server-minhneko-cloud-amd64.img|ubuntu-vm|ubuntu|ubuntu123"
+    ["Ubuntu 22.04 LTS"]="ubuntu|jammy|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/ubuntu-22.04-server-minhneko-cloud-amd64.img|ubuntu-vm|ubuntu|ubuntu123"
     ["Ubuntu 20.04 LTS"]="ubuntu|focal|https://cloud-images.ubuntu.com/focal/current/focal-server-cloudimg-amd64.img|ubuntu-vm|ubuntu|ubuntu123"
-    ["Debian 13"]="debian|trixie|https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2|debian-vm|debian|debian123"
-    ["Debian 12"]="debian|bookworm|https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2|debian-vm|debian|debian123"
+    ["Debian 13"]="debian|trixie|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-13-server-minhneko-cloud-amd64.img|debian-vm|debian|debian123"
+    ["Debian 12"]="debian|bookworm|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-12-server-minhneko-cloud-amd64.img|debian-vm|debian|debian123"
     ["Debian 11"]="debian|bullseye|https://cloud.debian.org/images/cloud/bullseye/latest/debian-11-genericcloud-amd64.qcow2|debian-vm|debian|debian123"
     ["Fedora 39"]="fedora|39|https://dl.fedoraproject.org/pub/archive/fedora/linux/releases/39/Cloud/x86_64/images/Fedora-Cloud-Base-39-1.5.x86_64.qcow2|fedora-vm|fedora|fedora123"
     ["Alpine 3.19"]="alpine|3.19|https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/cloud/nocloud_alpine-3.19.0-x86_64-bios-cloudinit-r0.qcow2|alpine-vm|alpine|alpine123"
@@ -162,6 +162,109 @@ kvm_available() {
         && [[ -r /dev/kvm && -w /dev/kvm ]]
 }
 
+find_ovmf_pair() {
+    OVMF_CODE_PATH=""
+    OVMF_VARS_TEMPLATE=""
+    local pair code vars
+    local -a pairs=(
+        "/usr/share/OVMF/OVMF_CODE_4M.fd|/usr/share/OVMF/OVMF_VARS_4M.fd"
+        "/usr/share/OVMF/OVMF_CODE.fd|/usr/share/OVMF/OVMF_VARS.fd"
+        "/usr/share/edk2/ovmf/OVMF_CODE.fd|/usr/share/edk2/ovmf/OVMF_VARS.fd"
+        "/usr/share/edk2/ovmf/OVMF_CODE_4M.fd|/usr/share/edk2/ovmf/OVMF_VARS_4M.fd"
+        "/usr/share/edk2/x64/OVMF_CODE.4m.fd|/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+        "/usr/share/edk2/x64/OVMF_CODE.fd|/usr/share/edk2/x64/OVMF_VARS.fd"
+        "/usr/share/qemu/OVMF_CODE_4M.fd|/usr/share/qemu/OVMF_VARS_4M.fd"
+        "/usr/share/qemu/OVMF_CODE.fd|/usr/share/qemu/OVMF_VARS.fd"
+    )
+    for pair in "${pairs[@]}"; do
+        IFS='|' read -r code vars <<< "$pair"
+        if [[ -r "$code" && -r "$vars" ]]; then
+            OVMF_CODE_PATH="$code"
+            OVMF_VARS_TEMPLATE="$vars"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensure_ovmf_available() {
+    find_ovmf_pair && return 0
+    print_status "WARN" "UEFI needs OVMF firmware files (CODE + VARS), but no compatible pair was found."
+    if command -v apt-get >/dev/null 2>&1 && { [[ "$(id -u)" == "0" ]] || command -v sudo >/dev/null 2>&1; }; then
+        local install_choice
+        read -rp "Install the ovmf package now? (y/N): " install_choice
+        if [[ "$install_choice" =~ ^[Yy]$ ]]; then
+            local -a sudo_cmd=()
+            [[ "$(id -u)" == "0" ]] || sudo_cmd=(sudo)
+            "${sudo_cmd[@]}" apt-get update -y && \
+                "${sudo_cmd[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y ovmf || return 1
+            hash -r
+            find_ovmf_pair && return 0
+            print_status "ERROR" "OVMF was installed, but a matching non-secure CODE/VARS pair was not found."
+        fi
+    fi
+    print_status "INFO" "Install OVMF manually (Ubuntu/Debian: sudo apt install ovmf; Fedora: sudo dnf install edk2-ovmf), then retry."
+    return 1
+}
+
+prepare_uefi_nvram() {
+    [[ "${FIRMWARE:-bios}" == "uefi" ]] || return 0
+    ensure_ovmf_available || return 1
+    UEFI_VARS_FILE="${UEFI_VARS_FILE:-$VM_DIR/$VM_NAME-vars.fd}"
+    if [[ ! -f "$UEFI_VARS_FILE" ]]; then
+        if ! cp -- "$OVMF_VARS_TEMPLATE" "$UEFI_VARS_FILE"; then
+            print_status "ERROR" "Cannot copy the OVMF variable template to $UEFI_VARS_FILE"
+            return 1
+        fi
+        chmod 600 "$UEFI_VARS_FILE"
+        print_status "SUCCESS" "Created per-VM UEFI NVRAM: $UEFI_VARS_FILE"
+    fi
+    [[ -r "$UEFI_VARS_FILE" && -w "$UEFI_VARS_FILE" ]]
+}
+
+select_accelerator() {
+    local choice
+    if ! kvm_available; then
+        ACCEL="tcg"
+        CPU_MODEL="max"
+        print_status "WARN" "KVM is unavailable — using TCG software emulation (no accelerator choice is needed)."
+        return 0
+    fi
+    echo "Acceleration mode:"
+    echo "  1) KVM — hardware acceleration (default)"
+    echo "  2) TCG — software emulation"
+    while true; do
+        read -rp "Choose acceleration (1/2, default: 1): " choice
+        choice="${choice:-1}"
+        case "$choice" in
+            1) ACCEL="kvm"; CPU_MODEL="host"; return 0 ;;
+            2) ACCEL="tcg"; CPU_MODEL="max"; return 0 ;;
+            *) print_status "ERROR" "Choose 1 for KVM or 2 for TCG." ;;
+        esac
+    done
+}
+
+select_firmware() {
+    local choice
+    echo "Boot firmware:"
+    echo "  1) BIOS (SeaBIOS, default)"
+    echo "  2) UEFI (OVMF / TianoCore)"
+    while true; do
+        read -rp "Choose firmware (1/2, default: 1): " choice
+        choice="${choice:-1}"
+        case "$choice" in
+            1) FIRMWARE="bios"; UEFI_VARS_FILE=""; return 0 ;;
+            2)
+                FIRMWARE="uefi"
+                UEFI_VARS_FILE="$VM_DIR/$VM_NAME-vars.fd"
+                prepare_uefi_nvram || return 1
+                return 0
+                ;;
+            *) print_status "ERROR" "Choose 1 for BIOS or 2 for UEFI." ;;
+        esac
+    done
+}
+
 # usable host memory in MB (min of MemAvailable and the cgroup limit); 0 = unknown
 host_mem_limit_mb() {
     local avail=0 lim f v
@@ -270,12 +373,14 @@ load_vm_config() {
     if [[ -f "$config_file" ]]; then
         unset VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME PASSWORD \
               DISK_SIZE MEMORY CPUS SSH_PORT GUI_MODE PORT_FORWARDS \
-              IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL
+              IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE
         # shellcheck source=/dev/null
         source "$config_file"
         # defaults for older .conf files (set -u safe)
         ACCEL="${ACCEL:-}"
         CPU_MODEL="${CPU_MODEL:-}"
+        FIRMWARE="${FIRMWARE:-bios}"
+        UEFI_VARS_FILE="${UEFI_VARS_FILE:-}"
         PORT_FORWARDS="${PORT_FORWARDS:-}"
         GUI_MODE="${GUI_MODE:-false}"
         return 0
@@ -291,7 +396,7 @@ save_vm_config() {
     : > "$f"
     for k in VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME PASSWORD \
              DISK_SIZE MEMORY CPUS SSH_PORT GUI_MODE PORT_FORWARDS \
-             IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL; do
+             IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE; do
         printf '%s=%q\n' "$k" "${!k:-}" >> "$f"
     done
     chmod 600 "$f"
@@ -467,6 +572,7 @@ show_vm_info() {
     echo "🌐 Port Forwards: ${PORT_FORWARDS:-None}"
     echo "⚡ Accel:         ${ACCEL:-auto-detect}"
     echo "🧠 CPU Model:     ${CPU_MODEL:-auto-detect}"
+    echo "🧩 Firmware:     ${FIRMWARE:-bios}"
     echo "📅 Created:       $CREATED"
     echo "💿 Image File:    $IMG_FILE"
     echo "🌱 Seed File:     $SEED_FILE"
@@ -682,17 +788,8 @@ create_new_vm() {
     # extra port forwards
     read -rp "$(print_status "INPUT" "🌐 Additional port forwards (e.g., 8080:80,8443:443 — Enter for none): ")" PORT_FORWARDS
 
-    # detect accel at create time — saved to conf
-    if kvm_available; then
-        ACCEL="kvm"
-        CPU_MODEL="host"
-        print_status "SUCCESS" "🚀 KVM available — will use hardware acceleration"
-    else
-        ACCEL="tcg"
-        CPU_MODEL="max"
-        print_status "WARN" "🐌 KVM not available — TCG (software) emulation"
-        print_status "INFO" "💡 TCG is slow (first boot can take several minutes): prefer Alpine/Debian, 512–1024MB RAM, 1–2 CPUs"
-    fi
+    select_accelerator
+    select_firmware || return 1
 
     IMG_FILE="$VM_DIR/$VM_NAME.img"
     SEED_FILE="$VM_DIR/$VM_NAME-seed.iso"
@@ -800,15 +897,27 @@ start_vm() {
         create_seed_iso || return 1
     fi
 
-    # ── re-detect KVM (host may have changed) ────────────────────────────────
+    # Keep the accelerator selected at creation; only fall back if KVM is no longer available.
     local accel cpu_model disk_cache aio_mode
 
-    if kvm_available; then
+    if [[ "${ACCEL:-}" == "tcg" ]]; then
+        accel="tcg"
+        cpu_model="max"
+        disk_cache="writeback"
+        aio_mode="threads"
+        print_status "INFO" "🐌 Using the saved TCG software-emulation setting"
+    elif kvm_available; then
         accel="kvm"
         cpu_model="host"
         disk_cache="none"
         aio_mode="native"      # native AIO requires O_DIRECT (cache=none)
         print_status "SUCCESS" "🚀 KVM available — hardware-accelerated mode"
+    elif [[ "${ACCEL:-}" == "kvm" ]]; then
+        accel="tcg"
+        cpu_model="max"
+        disk_cache="writeback"
+        aio_mode="threads"
+        print_status "WARN" "KVM is unavailable now — falling back to TCG software emulation"
     else
         accel="tcg"
         cpu_model="max"
@@ -816,6 +925,20 @@ start_vm() {
         aio_mode="threads"     # aio=native is rejected with cache=writeback
         print_status "WARN" "🐌 KVM not available — TCG (software) emulation"
     fi
+
+    local machine_type="pc"
+    FIRMWARE="${FIRMWARE:-bios}"
+    case "$FIRMWARE" in
+        bios) ;;
+        uefi)
+            machine_type="q35"
+            prepare_uefi_nvram || return 1
+            ;;
+        *)
+            print_status "ERROR" "Unsupported firmware setting: $FIRMWARE"
+            return 1
+            ;;
+    esac
 
     # cache=none needs O_DIRECT — fall back if the filesystem refuses it
     if [[ "$disk_cache" == "none" ]] \
@@ -846,12 +969,22 @@ start_vm() {
         -name "$vm_name"
         -m "$MEMORY"
         -smp "$CPUS"
-        -machine "type=pc,accel=${accel},hpet=off"
+        -machine "type=${machine_type},accel=${accel},hpet=off"
         -cpu "$cpu_model"
         -monitor "unix:$(monitor_sock "$vm_name"),server,nowait"
+        -no-reboot
     )
 
     [[ "$accel" == "kvm" ]] && qemu_cmd+=( -enable-kvm )
+
+    # OVMF needs read-only firmware code plus a writable, per-VM NVRAM copy.
+    # q35 and this CODE/VARS layout are used by the linux repo's BIOS/UEFI boot tests.
+    if [[ "$FIRMWARE" == "uefi" ]]; then
+        qemu_cmd+=(
+            -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE_PATH}"
+            -drive "if=pflash,format=raw,file=${UEFI_VARS_FILE}"
+        )
+    fi
 
     # disks — raw + virtio-blk-pci
     qemu_cmd+=(
@@ -859,8 +992,9 @@ start_vm() {
         -device "virtio-blk-pci,drive=hd0"
         -drive "file=${SEED_FILE},format=raw,if=none,id=cd0,readonly=on"
         -device "virtio-blk-pci,drive=cd0"
-        -boot order=c
     )
+    # Let OVMF discover the cloud image's EFI fallback loader itself; BIOS uses QEMU's disk order.
+    [[ "$FIRMWARE" == "bios" ]] && qemu_cmd+=( -boot order=c )
 
     # network — one virtio NIC, all port forwards on the same user netdev
     local hostfwd="hostfwd=tcp:${BIND_ADDR}:${SSH_PORT}-:22"
@@ -924,7 +1058,7 @@ start_vm() {
         local el prev=""
         for el in "${qemu_cmd[@]}"; do
             [[ "$el" == "-enable-kvm" ]] && continue
-            [[ "$el" == "type=pc,accel=kvm,hpet=off" ]] && el="type=pc,accel=tcg,hpet=off"
+            [[ "$el" == "type=${machine_type},accel=kvm,hpet=off" ]] && el="type=${machine_type},accel=tcg,hpet=off"
             [[ "$prev" == "-cpu" && "$el" == "host" ]] && el="max"
             tcg_cmd+=( "$el" )
             prev="$el"
@@ -1061,7 +1195,7 @@ delete_vm() {
     fi
 
     is_vm_running "$vm_name" && stop_vm "$vm_name"
-    rm -f "$IMG_FILE" "${IMG_FILE}.lock" "$SEED_FILE" "$(monitor_sock "$vm_name")" "$VM_DIR/$vm_name.conf"
+    rm -f "$IMG_FILE" "${IMG_FILE}.lock" "$SEED_FILE" "${UEFI_VARS_FILE:-}" "$(monitor_sock "$vm_name")" "$VM_DIR/$vm_name.conf"
     print_status "SUCCESS" "✅ VM '$vm_name' deleted"
 }
 
