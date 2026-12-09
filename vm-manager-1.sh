@@ -24,7 +24,7 @@ declare -A OS_OPTIONS=(
     ["Ubuntu 20.04 LTS"]="ubuntu|focal|https://cloud-images.ubuntu.com/focal/current/focal-server-cloudimg-amd64.img|ubuntu-vm|ubuntu|sha256:18f2977d77dfea1b74aee14533bd21c34f789139e949c57023b7364894b7e5e9"
     ["Debian 13"]="debian|trixie|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-13-server-minhneko-cloud-amd64.img|debian-vm|debian|sha256:0f494dc242abf9969fd4da5364fd1f46a6e26f938d923cb2335d72a8e1a52552"
     ["Debian 12"]="debian|bookworm|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-12-server-minhneko-cloud-amd64.img|debian-vm|debian|sha256:1ff14f4f895705ae3bc3b6d987f46883e408ad4b9a4d5fe301a2989badcdbf15"
-    ["Debian 11"]="debian|bullseye|https://cloud.debian.org/images/cloud/bullseye/latest/debian-11-genericcloud-amd64.qcow2|debian-vm|debian|sha512:4c95b65455482d2ec3aa1ec64e65b3084d120e21f45472bd4313d715b5527a7cfd21e0d262058e8300a684b7d22891daba44f5c783bc3bdb1bbfbeaae6acc765"
+    ["Debian 11"]="debian|bullseye|https://cloud.debian.org/images/cloud/bullseye/latest/debian-11-genericcloud-amd64.qcow2|debian-vm|debian|sha512:eca21286cadc03444eba75c35c30869707c39867b7cd4a78fa315a021243e21898d2675f5de2c5d8bd1e33753d01a7364cd1f479dbcbd7ea83d72612219ffda5"
     ["Fedora 39"]="fedora|39|https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/39/Cloud/x86_64/images/Fedora-Cloud-Base-39-1.5.x86_64.qcow2|fedora-vm|fedora|sha256:ab5be5058c5c839528a7d6373934e0ce5ad6c8f80bd71ed3390032027da52f37"
     ["Alpine 3.19"]="alpine|3.19|https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/cloud/nocloud_alpine-3.19.0-x86_64-bios-cloudinit-r0.qcow2|alpine-vm|alpine|sha512:0edbf148349b088afde70c50084a82e961e0e3cd8ef9117f3c51575a7ad01b15e081c5ea6f769c23ea97360f0dc498c16e31d945aeaef674f7aa566f3e6dd070"
 )
@@ -637,11 +637,9 @@ check_image_lock() {
             print_status "INFO" "🤔 This appears to be the same VM already running"
             read -rp "$(print_status "INPUT" "🔄 Kill existing process and restart? (y/N): ")" kill_choice
             if [[ "$kill_choice" =~ ^[Yy]$ ]]; then
-                kill "$pid" 2>/dev/null || true
-                wait_pid_exit "$pid" 10
-                if kill -0 "$pid" 2>/dev/null; then
-                    kill -9 "$pid" 2>/dev/null || true
-                    print_status "WARN" "⚠️  Forcefully terminated process $pid"
+                if ! terminate_pid "$pid" 10; then
+                    print_status "ERROR" "Could not terminate QEMU process $pid; refusing to reuse its image."
+                    return 1
                 fi
                 return 0
             fi
@@ -852,6 +850,15 @@ wait_pid_exit() {
     return 1
 }
 
+terminate_pid() {
+    local pid=$1 secs=${2:-5}
+    kill -0 "$pid" 2>/dev/null || return 0
+    kill -TERM "$pid" 2>/dev/null || true
+    if wait_pid_exit "$pid" "$secs"; then return 0; fi
+    kill -KILL "$pid" 2>/dev/null || true
+    wait_pid_exit "$pid" 5
+}
+
 # wait up to N seconds for the VM's qemu process to disappear
 wait_vm_exit() {
     local vm_name=$1 secs=$2 i
@@ -894,10 +901,15 @@ is_vm_running() {
 kill_vm_process() {
     local vm_name=$1 pid
     while IFS= read -r pid; do
-        kill "$pid" 2>/dev/null || true
-        if ! wait_pid_exit "$pid" 5; then kill -9 "$pid" 2>/dev/null || true; fi
+        if ! terminate_pid "$pid" 5; then
+            print_status "ERROR" "Could not stop QEMU process $pid for VM '$vm_name'."
+            return 1
+        fi
     done < <(vm_qemu_pids "$vm_name")
-    wait_vm_exit "$vm_name" 3 || true
+    if ! wait_vm_exit "$vm_name" 3; then
+        print_status "ERROR" "VM '$vm_name' is still running; refusing to continue."
+        return 1
+    fi
 }
 
 port_listening() {
@@ -1156,7 +1168,8 @@ create_new_vm() {
         i=$((i + 1))
     done < <(printf '%s\n' "${!OS_OPTIONS[@]}" | sort)
 
-    local choice
+    local choice artifact
+    local -a existing_artifacts=()
     while true; do
         read -rp "$(print_status "INPUT" "🎯 Enter your choice (1-${#OS_OPTIONS[@]}): ")" choice
         if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#OS_OPTIONS[@]}" ]; then
@@ -1175,8 +1188,15 @@ create_new_vm() {
         read -rp "$(print_status "INPUT" "🏷️  Enter VM name (default: $DEFAULT_HOSTNAME): ")" VM_NAME
         VM_NAME="${VM_NAME:-$DEFAULT_HOSTNAME}"
         validate_input "name" "$VM_NAME" || continue
-        if [[ -f "$VM_DIR/$VM_NAME.conf" ]]; then
-            print_status "ERROR" "⚠️  VM with name '$VM_NAME' already exists"
+        existing_artifacts=()
+        for artifact in "$VM_DIR/$VM_NAME.conf" "$VM_DIR/$VM_NAME.img" \
+                        "$VM_DIR/$VM_NAME-seed.iso" "$VM_DIR/$VM_NAME-vars.fd" \
+                        "$VM_DIR/$VM_NAME.img.raw.tmp"; do
+            [[ -e "$artifact" || -L "$artifact" ]] && existing_artifacts+=("$artifact")
+        done
+        if (( ${#existing_artifacts[@]} > 0 )); then
+            print_status "ERROR" "VM name '$VM_NAME' already has a config or VM artifacts: ${existing_artifacts[*]}"
+            print_status "INFO" "Choose another name or inspect/remove these orphaned files manually before retrying."
             continue
         fi
         break
@@ -1362,7 +1382,7 @@ stop_vm() {
         fi
         print_status "WARN" "⚠️  Guest did not power off in time — forcing stop"
     fi
-    kill_vm_process "$vm_name"
+    kill_vm_process "$vm_name" || return 1
     rm -f "$(monitor_sock "$vm_name")"
     print_status "SUCCESS" "✅ VM $vm_name stopped"
 }
@@ -1377,6 +1397,40 @@ run_qemu_command() {
     fi
 }
 
+ACTIVE_RUNNER_PID=""
+ACTIVE_VM_NAME=""
+ACTIVE_MONITOR_SOCKET=""
+
+handle_active_vm_signal() {
+    local signal_name=$1 exit_status=143 pid
+    [[ "$signal_name" == "INT" ]] && exit_status=130
+    trap '' INT TERM
+    if [[ -n "${ACTIVE_VM_NAME:-}" ]]; then
+        while IFS= read -r pid; do
+            terminate_pid "$pid" 5 || true
+        done < <(vm_qemu_pids "$ACTIVE_VM_NAME")
+    fi
+    if [[ "${ACTIVE_RUNNER_PID:-}" =~ ^[0-9]+$ ]]; then
+        terminate_pid "$ACTIVE_RUNNER_PID" 5 || true
+        wait "$ACTIVE_RUNNER_PID" 2>/dev/null || true
+    fi
+    [[ -z "${ACTIVE_MONITOR_SOCKET:-}" ]] || rm -f -- "$ACTIVE_MONITOR_SOCKET"
+    exit "$exit_status"
+}
+
+run_qemu_supervised() {
+    local use_limit=$1 limit=$2 rc=0
+    shift 2
+    trap 'handle_active_vm_signal TERM' TERM
+    trap 'handle_active_vm_signal INT' INT
+    run_qemu_command "$use_limit" "$limit" "$@" <&0 &
+    ACTIVE_RUNNER_PID=$!
+    wait "$ACTIVE_RUNNER_PID" || rc=$?
+    ACTIVE_RUNNER_PID=""
+    trap - TERM INT
+    return "$rc"
+}
+
 # ── start VM ──────────────────────────────────────────────────────────────────
 start_vm() {
     local vm_name=$1
@@ -1387,7 +1441,7 @@ start_vm() {
         print_status "WARN" "⚠️  VM '$vm_name' is already running"
         read -rp "$(print_status "INPUT" "🔄 Stop and restart? (y/N): ")" restart_choice
         if [[ "$restart_choice" =~ ^[Yy]$ ]]; then
-            kill_vm_process "$vm_name"
+            kill_vm_process "$vm_name" || return 1
         else
             return 1
         fi
@@ -1400,9 +1454,15 @@ start_vm() {
         if [[ "$force_kill" =~ ^[Yy]$ ]]; then
             local image_pid
             while IFS= read -r image_pid; do
-                kill "$image_pid" 2>/dev/null || true
-                if ! wait_pid_exit "$image_pid" 5; then kill -9 "$image_pid" 2>/dev/null || true; fi
+                if ! terminate_pid "$image_pid" 5; then
+                    print_status "ERROR" "Could not terminate QEMU process $image_pid; image remains protected."
+                    return 1
+                fi
             done < <(image_qemu_pids "$IMG_FILE")
+            if [[ -n "$(image_qemu_pids "$IMG_FILE")" ]]; then
+                print_status "ERROR" "A QEMU process still uses this image; refusing to start another VM."
+                return 1
+            fi
             rm -f "${IMG_FILE}.lock" 2>/dev/null || true
             print_status "SUCCESS" "✅ Terminated processes using the image"
         else
@@ -1518,7 +1578,6 @@ start_vm() {
         -machine "type=${machine_type},accel=${accel},hpet=off"
         -cpu "$cpu_model"
         -monitor "unix:$(monitor_sock "$vm_name"),server,nowait"
-        -no-reboot
     )
 
     [[ "$accel" == "kvm" ]] && qemu_cmd+=( -enable-kvm )
@@ -1613,7 +1672,9 @@ start_vm() {
         fi
     fi
     local t0=$SECONDS rc=0
-    run_qemu_command "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
+    ACTIVE_VM_NAME=$vm_name
+    ACTIVE_MONITOR_SOCKET=$(monitor_sock "$vm_name")
+    run_qemu_supervised "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     if (( rc != 0 )) && $gpu3d_enabled && (( SECONDS - t0 < 15 )); then
         print_status "WARN" "VirGL/OpenGL startup failed — retrying with the 2D virtio-gpu-pci device"
         local -a gpu_fallback_cmd=()
@@ -1628,7 +1689,7 @@ start_vm() {
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
         t0=$SECONDS
-        run_qemu_command "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
+        run_qemu_supervised "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
     if (( rc != 0 )) && [[ "$accel" == "kvm" ]] && (( SECONDS - t0 < 15 )); then
         print_status "WARN" "⚠️  QEMU failed to start with KVM — retrying with TCG (software emulation)"
@@ -1648,8 +1709,10 @@ start_vm() {
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
         t0=$SECONDS
-        run_qemu_command "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
+        run_qemu_supervised "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
+    ACTIVE_VM_NAME=""
+    ACTIVE_MONITOR_SOCKET=""
     if (( rc != 0 )); then
         print_status "ERROR" "❌ QEMU exited with error (code $rc)"
         rm -f "${IMG_FILE}.lock" "$(monitor_sock "$vm_name")" 2>/dev/null || true
@@ -1807,7 +1870,9 @@ delete_vm() {
         return 1
     fi
 
-    is_vm_running "$vm_name" && stop_vm "$vm_name"
+    if is_vm_running "$vm_name"; then
+        stop_vm "$vm_name" || return 1
+    fi
     rm -f "$IMG_FILE" "${IMG_FILE}.lock" "$SEED_FILE" "${UEFI_VARS_FILE:-}" "$(monitor_sock "$vm_name")" "$VM_DIR/$vm_name.conf"
     print_status "SUCCESS" "✅ VM '$vm_name' deleted"
 }
