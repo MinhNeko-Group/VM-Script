@@ -16,6 +16,9 @@ umask 077
 BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
 VM_DIR="${VM_DIR:-}"
 GHCS_MODE=false
+GHCS_CPUS=4
+GHCS_MEMORY_MB=14336
+GHCS_DISK_SIZE=400G
 
 # ── OS catalogue ──────────────────────────────────────────────────────────────
 declare -A OS_OPTIONS=(
@@ -775,8 +778,9 @@ load_vm_config() {
     PASSWORD=""
 
     if [[ "$GHCS_MODE" == "true" ]]; then
-        MEMORY=2048
-        CPUS=2
+        MEMORY=$GHCS_MEMORY_MB
+        CPUS=$GHCS_CPUS
+        DISK_SIZE=$GHCS_DISK_SIZE
     fi
 
     [[ "${VM_NAME:-}" == "$vm_name" && "${IMG_URL:-}" == https://* ]] || { print_status "ERROR" "VM config identity or image URL is invalid."; return 1; }
@@ -1230,10 +1234,10 @@ create_new_vm() {
     prompt_vm_password "$(print_status "INPUT" "🔑 Enter password (cannot be empty): ")"
 
     if [[ "$GHCS_MODE" == "true" ]]; then
-        DISK_SIZE="20G"
-        MEMORY=2048
-        CPUS=2
-        print_status "INFO" "GHCS defaults: disk 20G, RAM 2048 MB, 2 CPUs."
+        DISK_SIZE=$GHCS_DISK_SIZE
+        MEMORY=$GHCS_MEMORY_MB
+        CPUS=$GHCS_CPUS
+        print_status "INFO" "GHCS defaults: disk $DISK_SIZE on /mnt, RAM 14 GB, $CPUS CPUs."
     else
         while true; do
             read -rp "$(print_status "INPUT" "💾 Disk size (default: 20G): ")" DISK_SIZE
@@ -1578,7 +1582,31 @@ start_vm() {
         fi
     fi
 
-    # Persist the selected accelerator and matching CPU model together.
+    # ensure raw
+    ensure_raw "$IMG_FILE" || return 1
+
+    # Older GHCS VMs may still have the previous 20G virtual disk; only grow it.
+    if [[ "$GHCS_MODE" == "true" ]]; then
+        local target_size current_size
+        target_size=$(disk_size_to_bytes "$GHCS_DISK_SIZE") || return 1
+        current_size=$(image_virtual_size_bytes "$IMG_FILE") || current_size=""
+        if ! [[ "$current_size" =~ ^[0-9]+$ ]]; then
+            print_status "ERROR" "Cannot read the GHCS disk size; refusing to resize it."
+            return 1
+        fi
+        if (( current_size > target_size )); then
+            print_status "ERROR" "Existing GHCS disk exceeds 400G; refusing to shrink it or misreport its size."
+            return 1
+        elif (( current_size < target_size )); then
+            if ! qemu-img resize -f raw "$IMG_FILE" "$GHCS_DISK_SIZE"; then
+                print_status "ERROR" "Could not expand the existing GHCS disk to $GHCS_DISK_SIZE."
+                return 1
+            fi
+            print_status "INFO" "Expanded existing GHCS disk to $GHCS_DISK_SIZE on /mnt."
+        fi
+    fi
+
+    # Persist selected resources only after GHCS disk migration is known to be safe.
     ACCEL=$accel
     CPU_MODEL=$cpu_model
     if ! save_vm_config; then
@@ -1586,9 +1614,6 @@ start_vm() {
         return 1
     fi
     print_status "INFO" "💾 Patched conf: ACCEL=$accel  CPU_MODEL=$cpu_model"
-
-    # ensure raw
-    ensure_raw "$IMG_FILE" || return 1
 
     # ── build QEMU command ───────────────────────────────────────────────────
     local -a qemu_cmd=(
