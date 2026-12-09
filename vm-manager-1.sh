@@ -162,6 +162,12 @@ kvm_available() {
         && [[ -r /dev/kvm && -w /dev/kvm ]]
 }
 
+qemu_supports_virgl_gpu() {
+    local device_list
+    device_list=$(qemu-system-x86_64 -device help 2>&1 || true)
+    [[ "$device_list" == *"virtio-gpu-gl-pci"* ]]
+}
+
 find_ovmf_pair() {
     OVMF_CODE_PATH=""
     OVMF_VARS_TEMPLATE=""
@@ -1017,15 +1023,23 @@ start_vm() {
         -netdev "user,id=net0,${hostfwd}"
     )
 
-    # display
+    # Display/GPU: the GL backend is the QEMU VirGL 3D variant of virtio-gpu-pci.
+    local gpu3d_enabled=false
     if [[ "${GUI_MODE:-false}" == "true" && -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
         print_status "WARN" "⚠️  GUI mode needs a graphical session (DISPLAY not set) — using console instead"
     fi
     if [[ "${GUI_MODE:-false}" == "true" && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-        qemu_cmd+=( -vga virtio -display gtk )
-        print_status "INFO" "🖥️  GUI mode"
+        if qemu_supports_virgl_gpu; then
+            qemu_cmd+=( -vga none -device virtio-gpu-gl-pci -display gtk,gl=on )
+            gpu3d_enabled=true
+            print_status "INFO" "🖥️  GUI mode with virtio-gpu-gl-pci (VirGL 3D acceleration)"
+            print_status "WARN" "Use VirGL 3D only with trusted guest images; it shares access to the host GPU."
+        else
+            qemu_cmd+=( -vga none -device virtio-gpu-pci -display gtk )
+            print_status "WARN" "QEMU lacks virtio-gpu-gl-pci — using virtio-gpu-pci without 3D acceleration"
+        fi
     else
-        qemu_cmd+=( -nographic -serial mon:stdio )
+        qemu_cmd+=( -vga none -device virtio-gpu-pci -nographic -serial mon:stdio )
         print_status "INFO" "📟 Console mode — Ctrl+A then X to exit"
     fi
 
@@ -1052,6 +1066,22 @@ start_vm() {
     rm -f "$(monitor_sock "$vm_name")"
     local t0=$SECONDS rc=0
     "${qemu_cmd[@]}" || rc=$?
+    if (( rc != 0 )) && $gpu3d_enabled && (( SECONDS - t0 < 15 )); then
+        print_status "WARN" "VirGL/OpenGL startup failed — retrying with the 2D virtio-gpu-pci device"
+        local -a gpu_fallback_cmd=()
+        local gpu_arg
+        for gpu_arg in "${qemu_cmd[@]}"; do
+            [[ "$gpu_arg" == "virtio-gpu-gl-pci" ]] && gpu_arg="virtio-gpu-pci"
+            [[ "$gpu_arg" == "gtk,gl=on" ]] && gpu_arg="gtk"
+            gpu_fallback_cmd+=( "$gpu_arg" )
+        done
+        qemu_cmd=( "${gpu_fallback_cmd[@]}" )
+        gpu3d_enabled=false
+        rm -f "$(monitor_sock "$vm_name")"
+        rc=0
+        t0=$SECONDS
+        "${qemu_cmd[@]}" || rc=$?
+    fi
     if (( rc != 0 )) && [[ "$accel" == "kvm" ]] && (( SECONDS - t0 < 15 )); then
         print_status "WARN" "⚠️  QEMU failed to start with KVM — retrying with TCG (software emulation)"
         local -a tcg_cmd=()
@@ -1063,11 +1093,13 @@ start_vm() {
             tcg_cmd+=( "$el" )
             prev="$el"
         done
+        qemu_cmd=( "${tcg_cmd[@]}" )
         conf_set "$VM_DIR/$vm_name.conf" ACCEL "tcg"
         conf_set "$VM_DIR/$vm_name.conf" CPU_MODEL "max"
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
-        "${tcg_cmd[@]}" || rc=$?
+        t0=$SECONDS
+        "${qemu_cmd[@]}" || rc=$?
     fi
     if (( rc != 0 )); then
         print_status "ERROR" "❌ QEMU exited with error (code $rc)"
