@@ -1489,7 +1489,7 @@ start_vm() {
         create_seed_iso || return 1
     fi
 
-    # Keep the accelerator selected at creation; only fall back if KVM is no longer available.
+    # Prefer KVM whenever it is available, even if this VM previously used TCG.
     local accel cpu_model disk_cache aio_mode tcg_threads="${QEMU_TCG_THREADS:-multi}"
     if [[ "$tcg_threads" != "multi" && "$tcg_threads" != "single" ]]; then
         print_status "WARN" "QEMU_TCG_THREADS must be multi or single; using multi by default."
@@ -1508,18 +1508,18 @@ start_vm() {
         disk_cache="writeback"
         aio_mode="threads"
         print_status "INFO" "GHCS selected TCG automatically because KVM is unavailable."
-    elif [[ "${ACCEL:-}" == "tcg" ]]; then
-        accel="tcg"
-        cpu_model="max"
-        disk_cache="writeback"
-        aio_mode="threads"
-        print_status "INFO" "🐌 Using the saved TCG software-emulation setting"
     elif kvm_available; then
         accel="kvm"
         cpu_model="host"
         disk_cache="none"
         aio_mode="native"      # native AIO requires O_DIRECT (cache=none)
         print_status "SUCCESS" "🚀 KVM available — hardware-accelerated mode"
+    elif [[ "${ACCEL:-}" == "tcg" ]]; then
+        accel="tcg"
+        cpu_model="max"
+        disk_cache="writeback"
+        aio_mode="threads"
+        print_status "INFO" "🐌 KVM unavailable — using TCG software emulation"
     elif [[ "${ACCEL:-}" == "kvm" ]]; then
         accel="tcg"
         cpu_model="max"
