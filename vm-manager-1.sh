@@ -1387,48 +1387,51 @@ stop_vm() {
     print_status "SUCCESS" "✅ VM $vm_name stopped"
 }
 
-run_qemu_command() {
-    local use_limit=$1 limit=$2
+LAUNCHED_RUNNER_PID=""
+
+launch_qemu_detached() {
+    local use_limit=$1 limit=$2 log_file="$VM_DIR/$VM_NAME.qemu.log"
+    local runner_pid elapsed=0 pid
     shift 2
-    if [[ "$use_limit" == "true" ]]; then
-        cpulimit --limit="$limit" -- "$@"
+    [[ ! -L "$log_file" ]] || { print_status "ERROR" "QEMU log path must not be a symlink: $log_file"; return 1; }
+    : >> "$log_file" || { print_status "ERROR" "Cannot write QEMU log: $log_file"; return 1; }
+    chmod 600 -- "$log_file" || return 1
+
+    if command -v setsid >/dev/null 2>&1; then
+        if [[ "$use_limit" == "true" ]]; then
+            nohup setsid cpulimit --limit="$limit" -- "$@" >> "$log_file" 2>&1 </dev/null &
+        else
+            nohup setsid "$@" >> "$log_file" 2>&1 </dev/null &
+        fi
+    elif [[ "$use_limit" == "true" ]]; then
+        nohup cpulimit --limit="$limit" -- "$@" >> "$log_file" 2>&1 </dev/null &
     else
-        "$@"
+        nohup "$@" >> "$log_file" 2>&1 </dev/null &
     fi
-}
+    runner_pid=$!
+    LAUNCHED_RUNNER_PID=$runner_pid
 
-ACTIVE_RUNNER_PID=""
-ACTIVE_VM_NAME=""
-ACTIVE_MONITOR_SOCKET=""
+    # Wait for both a live QEMU process using this disk and its control socket.
+    # A detached VM must not be reported as started when QEMU rejected its options.
+    while (( elapsed < 20 )); do
+        if [[ -S "$(monitor_sock "$VM_NAME")" ]] && [[ -n "$(image_qemu_pids "$IMG_FILE")" ]]; then
+            print_status "SUCCESS" "QEMU is running in the background. Closing this terminal will not stop the VM."
+            print_status "INFO" "QEMU log: $log_file"
+            return 0
+        fi
+        if ! kill -0 "$runner_pid" 2>/dev/null && [[ -z "$(image_qemu_pids "$IMG_FILE")" ]]; then
+            break
+        fi
+        sleep 0.5
+        elapsed=$((elapsed + 1))
+    done
 
-handle_active_vm_signal() {
-    local signal_name=$1 exit_status=143 pid
-    [[ "$signal_name" == "INT" ]] && exit_status=130
-    trap '' INT TERM
-    if [[ -n "${ACTIVE_VM_NAME:-}" ]]; then
-        while IFS= read -r pid; do
-            terminate_pid "$pid" 5 || true
-        done < <(vm_qemu_pids "$ACTIVE_VM_NAME")
-    fi
-    if [[ "${ACTIVE_RUNNER_PID:-}" =~ ^[0-9]+$ ]]; then
-        terminate_pid "$ACTIVE_RUNNER_PID" 5 || true
-        wait "$ACTIVE_RUNNER_PID" 2>/dev/null || true
-    fi
-    [[ -z "${ACTIVE_MONITOR_SOCKET:-}" ]] || rm -f -- "$ACTIVE_MONITOR_SOCKET"
-    exit "$exit_status"
-}
-
-run_qemu_supervised() {
-    local use_limit=$1 limit=$2 rc=0
-    shift 2
-    trap 'handle_active_vm_signal TERM' TERM
-    trap 'handle_active_vm_signal INT' INT
-    run_qemu_command "$use_limit" "$limit" "$@" <&0 &
-    ACTIVE_RUNNER_PID=$!
-    wait "$ACTIVE_RUNNER_PID" || rc=$?
-    ACTIVE_RUNNER_PID=""
-    trap - TERM INT
-    return "$rc"
+    while IFS= read -r pid; do terminate_pid "$pid" 3 || true; done < <(image_qemu_pids "$IMG_FILE")
+    terminate_pid "$runner_pid" 2>/dev/null || true
+    rm -f -- "$(monitor_sock "$VM_NAME")"
+    print_status "ERROR" "QEMU did not become ready; recent log output follows:"
+    tail -n 20 -- "$log_file" 2>/dev/null || true
+    return 1
 }
 
 # ── start VM ──────────────────────────────────────────────────────────────────
@@ -1487,7 +1490,11 @@ start_vm() {
     fi
 
     # Keep the accelerator selected at creation; only fall back if KVM is no longer available.
-    local accel cpu_model disk_cache aio_mode
+    local accel cpu_model disk_cache aio_mode tcg_threads="${QEMU_TCG_THREADS:-multi}"
+    if [[ "$tcg_threads" != "multi" && "$tcg_threads" != "single" ]]; then
+        print_status "WARN" "QEMU_TCG_THREADS must be multi or single; using multi by default."
+        tcg_threads=multi
+    fi
 
     if [[ "$GHCS_MODE" == "true" ]] && kvm_available; then
         accel="kvm"
@@ -1575,12 +1582,16 @@ start_vm() {
         -name "$vm_name"
         -m "$MEMORY"
         -smp "$CPUS"
-        -machine "type=${machine_type},accel=${accel},hpet=off"
+        -machine "type=${machine_type},hpet=off"
         -cpu "$cpu_model"
         -monitor "unix:$(monitor_sock "$vm_name"),server,nowait"
     )
 
-    [[ "$accel" == "kvm" ]] && qemu_cmd+=( -enable-kvm )
+    if [[ "$accel" == "kvm" ]]; then
+        qemu_cmd+=( -accel kvm )
+    else
+        qemu_cmd+=( -accel "tcg,thread=$tcg_threads" )
+    fi
 
     # OVMF needs read-only firmware code plus a writable, per-VM NVRAM copy.
     # q35 and this CODE/VARS layout are used by the linux repo's BIOS/UEFI boot tests.
@@ -1627,6 +1638,8 @@ start_vm() {
     if [[ "${GUI_MODE:-false}" == "true" && -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
         print_status "WARN" "⚠️  GUI mode needs a graphical session (DISPLAY not set) — using console instead"
     fi
+    local serial_log="$VM_DIR/$vm_name.serial.log"
+    [[ ! -L "$serial_log" ]] || { print_status "ERROR" "Serial log path must not be a symlink: $serial_log"; return 1; }
     if [[ "${GUI_MODE:-false}" == "true" && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
         if qemu_supports_virgl_gpu; then
             qemu_cmd+=( -vga none -device virtio-gpu-gl-pci -display gtk,gl=on )
@@ -1638,8 +1651,8 @@ start_vm() {
             print_status "WARN" "QEMU lacks virtio-gpu-gl-pci — using virtio-gpu-pci without 3D acceleration"
         fi
     else
-        qemu_cmd+=( -vga none -device virtio-gpu-pci -nographic -serial mon:stdio )
-        print_status "INFO" "📟 Console mode — Ctrl+A then X to exit"
+        qemu_cmd+=( -vga none -device virtio-gpu-pci -display none -serial "file:$VM_DIR/$vm_name.serial.log" )
+        print_status "INFO" "📟 Headless mode — guest serial output is saved to $VM_DIR/$vm_name.serial.log"
     fi
 
     # shared extras
@@ -1672,9 +1685,7 @@ start_vm() {
         fi
     fi
     local t0=$SECONDS rc=0
-    ACTIVE_VM_NAME=$vm_name
-    ACTIVE_MONITOR_SOCKET=$(monitor_sock "$vm_name")
-    run_qemu_supervised "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
+    launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     if (( rc != 0 )) && $gpu3d_enabled && (( SECONDS - t0 < 15 )); then
         print_status "WARN" "VirGL/OpenGL startup failed — retrying with the 2D virtio-gpu-pci device"
         local -a gpu_fallback_cmd=()
@@ -1689,38 +1700,66 @@ start_vm() {
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
         t0=$SECONDS
-        run_qemu_supervised "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
+        launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
     if (( rc != 0 )) && [[ "$accel" == "kvm" ]] && (( SECONDS - t0 < 15 )); then
         print_status "WARN" "⚠️  QEMU failed to start with KVM — retrying with TCG (software emulation)"
         local -a tcg_cmd=()
         local el prev=""
         for el in "${qemu_cmd[@]}"; do
-            [[ "$el" == "-enable-kvm" ]] && continue
-            [[ "$el" == "type=${machine_type},accel=kvm,hpet=off" ]] && el="type=${machine_type},accel=tcg,hpet=off"
+            [[ "$prev" == "-accel" && "$el" == "kvm" ]] && el="tcg,thread=$tcg_threads"
             [[ "$prev" == "-cpu" && "$el" == "host" ]] && el="max"
             tcg_cmd+=( "$el" )
             prev="$el"
         done
         qemu_cmd=( "${tcg_cmd[@]}" )
         use_cpulimit=false
+        accel=tcg
         conf_set "$VM_DIR/$vm_name.conf" ACCEL "tcg"
         conf_set "$VM_DIR/$vm_name.conf" CPU_MODEL "max"
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
         t0=$SECONDS
-        run_qemu_supervised "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
+        launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
-    ACTIVE_VM_NAME=""
-    ACTIVE_MONITOR_SOCKET=""
+    if (( rc != 0 )) && [[ "$accel" == "tcg" && "$tcg_threads" == "multi" ]] && (( SECONDS - t0 < 15 )); then
+        print_status "WARN" "QEMU could not initialize multi-threaded TCG; retrying with single-threaded TCG."
+        local -a single_tcg_cmd=()
+        local el prev=""
+        for el in "${qemu_cmd[@]}"; do
+            [[ "$prev" == "-accel" && "$el" == "tcg,thread=multi" ]] && el="tcg,thread=single"
+            single_tcg_cmd+=( "$el" )
+            prev="$el"
+        done
+        qemu_cmd=( "${single_tcg_cmd[@]}" )
+        tcg_threads=single
+        rm -f "$(monitor_sock "$vm_name")"
+        rc=0
+        t0=$SECONDS
+        launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
+    fi
+    if (( rc != 0 )) && [[ "$accel" == "tcg" && "$tcg_threads" == "single" ]] && (( SECONDS - t0 < 15 )); then
+        print_status "WARN" "QEMU does not support the TCG thread property; retrying with its default TCG mode."
+        local -a default_tcg_cmd=()
+        local el prev=""
+        for el in "${qemu_cmd[@]}"; do
+            if [[ "$prev" == "-accel" && "$el" == "tcg,thread=single" ]]; then el=tcg; fi
+            default_tcg_cmd+=( "$el" )
+            prev="$el"
+        done
+        qemu_cmd=( "${default_tcg_cmd[@]}" )
+        tcg_threads=plain
+        rm -f "$(monitor_sock "$vm_name")"
+        rc=0
+        t0=$SECONDS
+        launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
+    fi
     if (( rc != 0 )); then
         print_status "ERROR" "❌ QEMU exited with error (code $rc)"
         rm -f "${IMG_FILE}.lock" "$(monitor_sock "$vm_name")" 2>/dev/null || true
         return 1
     fi
-    rm -f "$(monitor_sock "$vm_name")"
-
-    print_status "INFO" "🛑 VM $vm_name shut down"
+    print_status "INFO" "VM $vm_name remains active in the background; use Stop from this manager to shut it down."
 }
 
 # ── edit VM config ────────────────────────────────────────────────────────────
@@ -1873,7 +1912,9 @@ delete_vm() {
     if is_vm_running "$vm_name"; then
         stop_vm "$vm_name" || return 1
     fi
-    rm -f "$IMG_FILE" "${IMG_FILE}.lock" "$SEED_FILE" "${UEFI_VARS_FILE:-}" "$(monitor_sock "$vm_name")" "$VM_DIR/$vm_name.conf"
+    rm -f "$IMG_FILE" "${IMG_FILE}.lock" "$SEED_FILE" "${UEFI_VARS_FILE:-}" \
+        "$VM_DIR/$vm_name.qemu.log" "$VM_DIR/$vm_name.serial.log" \
+        "$(monitor_sock "$vm_name")" "$VM_DIR/$vm_name.conf"
     print_status "SUCCESS" "✅ VM '$vm_name' deleted"
 }
 
