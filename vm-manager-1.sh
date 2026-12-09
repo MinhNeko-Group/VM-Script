@@ -6,35 +6,27 @@ if (( BASH_VERSINFO[0] < 4 )); then
     exit 1
 fi
 set -euo pipefail
+umask 077
 
 # =============================
 # MinhNeko VM — Multi-VM Manager (KVM-aware, raw+virtio)
 # =============================
 
-VM_DIR_FROM_ENV="${VM_DIR:+1}"
-# Address QEMU binds forwarded ports to. Empty = all interfaces (old behaviour).
-# Set BIND_ADDR=127.0.0.1 to keep SSH reachable only from the host itself.
-BIND_ADDR="${BIND_ADDR:-}"
-
-# Default VM dir. If VMs already exist in the old dir, keep using it.
-if [[ -z "${VM_DIR:-}" ]]; then
-    if [[ -d /var/lib/vishnu-vms && ! -d /var/lib/minhneko-vms ]]; then
-        VM_DIR="/var/lib/vishnu-vms"
-    else
-        VM_DIR="/var/lib/minhneko-vms"
-    fi
-fi
+# SSH forwards bind to localhost by default; use BIND_ADDR=0.0.0.0 only when public access is intentional.
+BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
+VM_DIR="${VM_DIR:-}"
+GHCS_MODE=false
 
 # ── OS catalogue ──────────────────────────────────────────────────────────────
 declare -A OS_OPTIONS=(
-    ["Ubuntu 24.04 LTS"]="ubuntu|noble|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/ubuntu-24.04-server-minhneko-cloud-amd64.img|ubuntu-vm|ubuntu|ubuntu123"
-    ["Ubuntu 22.04 LTS"]="ubuntu|jammy|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/ubuntu-22.04-server-minhneko-cloud-amd64.img|ubuntu-vm|ubuntu|ubuntu123"
-    ["Ubuntu 20.04 LTS"]="ubuntu|focal|https://cloud-images.ubuntu.com/focal/current/focal-server-cloudimg-amd64.img|ubuntu-vm|ubuntu|ubuntu123"
-    ["Debian 13"]="debian|trixie|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-13-server-minhneko-cloud-amd64.img|debian-vm|debian|debian123"
-    ["Debian 12"]="debian|bookworm|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-12-server-minhneko-cloud-amd64.img|debian-vm|debian|debian123"
-    ["Debian 11"]="debian|bullseye|https://cloud.debian.org/images/cloud/bullseye/latest/debian-11-genericcloud-amd64.qcow2|debian-vm|debian|debian123"
-    ["Fedora 39"]="fedora|39|https://dl.fedoraproject.org/pub/archive/fedora/linux/releases/39/Cloud/x86_64/images/Fedora-Cloud-Base-39-1.5.x86_64.qcow2|fedora-vm|fedora|fedora123"
-    ["Alpine 3.19"]="alpine|3.19|https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/cloud/nocloud_alpine-3.19.0-x86_64-bios-cloudinit-r0.qcow2|alpine-vm|alpine|alpine123"
+    ["Ubuntu 24.04 LTS"]="ubuntu|noble|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/ubuntu-24.04-server-minhneko-cloud-amd64.img|ubuntu-vm|ubuntu|sha256:215f72f76065f988514a6c8a892d8764464e390d7bc2ff46607c9a33df53e176"
+    ["Ubuntu 22.04 LTS"]="ubuntu|jammy|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/ubuntu-22.04-server-minhneko-cloud-amd64.img|ubuntu-vm|ubuntu|sha256:fd581a60d14abc4900bc7a74d72191c28d953fcec2c18b862a81eb0fb94f6d09"
+    ["Ubuntu 20.04 LTS"]="ubuntu|focal|https://cloud-images.ubuntu.com/focal/current/focal-server-cloudimg-amd64.img|ubuntu-vm|ubuntu|sha256:18f2977d77dfea1b74aee14533bd21c34f789139e949c57023b7364894b7e5e9"
+    ["Debian 13"]="debian|trixie|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-13-server-minhneko-cloud-amd64.img|debian-vm|debian|sha256:0f494dc242abf9969fd4da5364fd1f46a6e26f938d923cb2335d72a8e1a52552"
+    ["Debian 12"]="debian|bookworm|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-12-server-minhneko-cloud-amd64.img|debian-vm|debian|sha256:1ff14f4f895705ae3bc3b6d987f46883e408ad4b9a4d5fe301a2989badcdbf15"
+    ["Debian 11"]="debian|bullseye|https://cloud.debian.org/images/cloud/bullseye/latest/debian-11-genericcloud-amd64.qcow2|debian-vm|debian|sha512:4c95b65455482d2ec3aa1ec64e65b3084d120e21f45472bd4313d715b5527a7cfd21e0d262058e8300a684b7d22891daba44f5c783bc3bdb1bbfbeaae6acc765"
+    ["Fedora 39"]="fedora|39|https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/39/Cloud/x86_64/images/Fedora-Cloud-Base-39-1.5.x86_64.qcow2|fedora-vm|fedora|sha256:ab5be5058c5c839528a7d6373934e0ce5ad6c8f80bd71ed3390032027da52f37"
+    ["Alpine 3.19"]="alpine|3.19|https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/cloud/nocloud_alpine-3.19.0-x86_64-bios-cloudinit-r0.qcow2|alpine-vm|alpine|sha512:0edbf148349b088afde70c50084a82e961e0e3cd8ef9117f3c51575a7ad01b15e081c5ea6f769c23ea97360f0dc498c16e31d945aeaef674f7aa566f3e6dd070"
 )
 
 # ── header ────────────────────────────────────────────────────────────────────
@@ -70,13 +62,187 @@ print_status() {
     printf '%b %s\n' "$prefix" "$message"
 }
 
+valid_ipv4_address() {
+    local address=$1 a b c d extra octet
+    IFS='.' read -r a b c d extra <<< "$address"
+    [[ -z "${extra:-}" && -n "${a:-}" && -n "${b:-}" && -n "${c:-}" && -n "${d:-}" ]] || return 1
+    for octet in "$a" "$b" "$c" "$d"; do
+        [[ "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+        (( 10#$octet <= 255 )) || return 1
+    done
+}
+
+validate_port_forwards() {
+    local mapping host_port guest_port
+    local -a mappings=()
+    local -A seen_host_ports=()
+    [[ -z "${1:-}" ]] && return 0
+    IFS=',' read -ra mappings <<< "$1"
+    for mapping in "${mappings[@]}"; do
+        [[ "$mapping" =~ ^([0-9]{1,5}):([0-9]{1,5})$ ]] || return 1
+        host_port=$((10#${BASH_REMATCH[1]}))
+        guest_port=$((10#${BASH_REMATCH[2]}))
+        (( host_port >= 23 && host_port <= 65535 && guest_port >= 1 && guest_port <= 65535 )) || return 1
+        [[ -z "${seen_host_ports[$host_port]:-}" ]] || return 1
+        seen_host_ports[$host_port]=1
+        if [[ "${SSH_PORT:-}" =~ ^[0-9]{1,5}$ ]] && (( host_port == 10#$SSH_PORT )); then return 1; fi
+    done
+}
+
+is_github_codespaces() {
+    local script_dir forwarding_domain
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    forwarding_domain=${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-}
+    [[ "${CODESPACES:-}" == "true" ]] || return 1
+    [[ "${CODESPACE_NAME:-}" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || return 1
+    [[ "$forwarding_domain" =~ ^[A-Za-z0-9.-]+\.github\.dev$ ]] || return 1
+    [[ "${GITHUB_REPOSITORY:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
+    [[ -d /workspaces && "$script_dir" == /workspaces/* ]]
+}
+
+prepare_vm_directory() {
+    local owner mode account_home resolved_dir
+    [[ ! -L "$VM_DIR" ]] || { print_status "ERROR" "VM_DIR không được là symlink."; return 1; }
+    account_home=$(getent passwd "$EUID" 2>/dev/null | cut -d: -f6 || true)
+    if [[ "$GHCS_MODE" != "true" ]]; then
+        [[ -n "$account_home" ]] || account_home=/root
+        account_home=$(realpath -m -- "$account_home") || return 1
+        resolved_dir=$(realpath -m -- "$VM_DIR") || return 1
+        if [[ "$resolved_dir" != "$account_home"/* ]]; then
+            print_status "ERROR" "VM_DIR ngoài GHCS phải nằm trong thư mục con riêng của home hiện tại ($account_home)."
+            return 1
+        fi
+        VM_DIR=$resolved_dir
+    else
+        [[ "$VM_DIR" == "/mnt/minhneko-vms" ]] || { print_status "ERROR" "GHCS VM storage must remain under /mnt/minhneko-vms."; return 1; }
+    fi
+    case "$VM_DIR" in
+        /|/root|/home|/mnt|/workspaces|/etc|/usr|/var|/opt|/tmp|/dev|/proc|/sys)
+            print_status "ERROR" "VM_DIR phải là thư mục VM chuyên dụng, không phải thư mục hệ thống hoặc mount root."
+            return 1 ;;
+    esac
+    if [[ -n "$account_home" && "$VM_DIR" == "$account_home" ]] || [[ -n "${HOME:-}" && "$VM_DIR" == "$HOME" ]]; then
+        print_status "ERROR" "VM_DIR không được trỏ trực tiếp tới thư mục home; hãy dùng thư mục con riêng cho VM."
+        return 1
+    fi
+    if [[ -e "$VM_DIR" ]]; then
+        [[ -d "$VM_DIR" ]] || { print_status "ERROR" "VM_DIR already exists and is not a directory."; return 1; }
+        owner=$(stat -c '%u' -- "$VM_DIR") || return 1
+        [[ "$owner" == "$EUID" ]] || { print_status "ERROR" "VM_DIR must be owned by the current user."; return 1; }
+        mode=$(stat -c '%a' -- "$VM_DIR") || return 1
+        (( (8#$mode & 077) == 0 )) || { print_status "ERROR" "VM_DIR is accessible to other users; restrict its permissions to 700 first."; return 1; }
+    elif [[ "$GHCS_MODE" == "true" && "$EUID" != "0" ]]; then
+        command -v sudo >/dev/null 2>&1 || { print_status "ERROR" "Cần sudo để tạo VM storage trên volume GHCS."; return 1; }
+        sudo mkdir -p -- "$VM_DIR" || return 1
+        sudo chown -- "$(id -u):$(id -g)" "$VM_DIR" || return 1
+        sudo chmod 700 -- "$VM_DIR" || return 1
+    else
+        mkdir -p -- "$VM_DIR" || return 1
+        chmod 700 -- "$VM_DIR" || return 1
+    fi
+    [[ -d "$VM_DIR" && -w "$VM_DIR" ]]
+}
+
+mount_github_codespaces_volume() {
+    local threshold=500000000000 source mounted_size mounted_type mounted_fstype candidate
+    local -a candidates=()
+    echo "Kiểm tra phân vùng đã được mount vào /mnt..."
+    if mountpoint -q /mnt; then
+        source=$(findmnt -n -o SOURCE --target /mnt 2>/dev/null || true)
+        source=${source%%\[*}
+        source=$(readlink -f -- "$source" 2>/dev/null || printf '%s' "$source")
+        mounted_size=$(lsblk -b -n -d -o SIZE -- "$source" 2>/dev/null | sed -n '1p' || true)
+        mounted_type=$(lsblk -n -o TYPE -- "$source" 2>/dev/null | sed -n '1p' || true)
+        mounted_fstype=$(findmnt -n -o FSTYPE --target /mnt 2>/dev/null || true)
+        if [[ "$source" == /dev/* && "$mounted_type" == "part" && "$mounted_fstype" =~ ^(ext2|ext3|ext4|xfs|btrfs)$ \
+           && "$mounted_size" =~ ^[0-9]+$ ]] && (( mounted_size > threshold )); then
+            echo "Phân vùng lớn hơn 500GB đã được mount vào /mnt. Tiếp tục..."
+        else
+            print_status "ERROR" "/mnt đã được mount nhưng không thể xác minh đó là volume lớn hơn 500GB; dừng để tránh ghi nhầm ổ."
+            return 1
+        fi
+    else
+        echo "Phân vùng chưa được mount. Đang tìm phân vùng lớn hơn 500GB..."
+        while IFS= read -r candidate; do
+            [[ -n "$candidate" ]] && candidates+=("$candidate")
+        done < <(
+            lsblk -b -n -r -p -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT 2>/dev/null |
+                awk '$2 > 500000000000 && $3 == "part" && $4 ~ /^(ext2|ext3|ext4|xfs|btrfs)$/ && $5 == "" { print $1 }'
+        )
+        if (( ${#candidates[@]} == 0 )); then
+            print_status "ERROR" "Không tìm thấy phân vùng filesystem hợp lệ, chưa mount, lớn hơn 500GB."
+            return 1
+        fi
+        if (( ${#candidates[@]} != 1 )); then
+            print_status "ERROR" "Tìm thấy nhiều phân vùng phù hợp; hãy mount volume GHCS vào /mnt thủ công để tránh chọn nhầm."
+            printf '  %s\n' "${candidates[@]}"
+            return 1
+        fi
+        candidate=${candidates[0]}
+        [[ ! -L /mnt && ( ! -e /mnt || -d /mnt ) ]] || { print_status "ERROR" "/mnt must be a real directory, not a symlink or file."; return 1; }
+        if [[ -n "$(find /mnt -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+            print_status "ERROR" "/mnt không rỗng và chưa mount; dừng để không che khuất dữ liệu hiện có."
+            return 1
+        fi
+        echo "Đã tìm thấy phân vùng: $candidate"
+        mkdir -p /mnt
+        if (( EUID == 0 )); then
+            if ! mount -o nodev,nosuid,noexec -- "$candidate" /mnt; then
+                print_status "ERROR" "Mount thất bại; volume không được gắn vào /mnt."
+                return 1
+            fi
+        elif command -v sudo >/dev/null 2>&1; then
+            if ! sudo mount -o nodev,nosuid,noexec -- "$candidate" /mnt; then
+                print_status "ERROR" "Mount thất bại; volume không được gắn vào /mnt."
+                return 1
+            fi
+        else
+            print_status "ERROR" "Cần sudo để mount phân vùng GHCS vào /mnt."
+            return 1
+        fi
+        if ! mountpoint -q /mnt; then
+            print_status "ERROR" "Mount thất bại; /mnt chưa phải mountpoint."
+            return 1
+        fi
+        echo "Phân vùng $candidate đã được mount vào /mnt."
+    fi
+
+    VM_DIR="/mnt/minhneko-vms"
+}
+
+initialize_storage() {
+    if is_github_codespaces; then
+        GHCS_MODE=true
+        mount_github_codespaces_volume || return 1
+    else
+        GHCS_MODE=false
+        if [[ -z "$VM_DIR" ]]; then
+            local home
+            if (( EUID == 0 )); then
+                home="/root"
+            else
+                home=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)
+                [[ "$home" == /home/* ]] || home="/root"
+            fi
+            VM_DIR="$home/minhneko-vms"
+        fi
+        [[ "$VM_DIR" == /* ]] || VM_DIR="$PWD/$VM_DIR"
+    fi
+    if [[ "$VM_DIR" == *,* || "$VM_DIR" == *'='* || "$VM_DIR" == *'\'* ]]; then
+        print_status "ERROR" "VM_DIR không được chứa dấu phẩy, dấu bằng hoặc backslash vì QEMU diễn giải các ký tự này trong đường dẫn thiết bị."
+        return 1
+    fi
+    prepare_vm_directory
+}
+
 pause() {
     read -rp "$(print_status "INPUT" "⏎ Press Enter to continue...")" _
 }
 
 # ── dependency check ──────────────────────────────────────────────────────────
 check_dependencies() {
-    local deps=("qemu-system-x86_64" "wget" "qemu-img" "openssl" "pgrep" "pkill" "ps")
+    local deps=("qemu-system-x86_64" "wget" "qemu-img" "openssl" "ps" "base64" "sha256sum" "sha512sum" "lsblk" "mountpoint" "findmnt")
+    if kvm_available; then deps+=("cpulimit"); fi
     local missing=() dep t
     for dep in "${deps[@]}"; do
         command -v "$dep" &>/dev/null || missing+=("$dep")
@@ -102,8 +268,11 @@ check_dependencies() {
         for dep in "${missing[@]}"; do
             case $dep in
                 qemu-system-x86_64|qemu-img) n="pkgs.qemu" ;;
+                base64|sha256sum|sha512sum)  n="pkgs.coreutils" ;;
+                lsblk|mountpoint|findmnt)    n="pkgs.util-linux" ;;
+                cpulimit)                    n="pkgs.cpulimit" ;;
                 cloud-localds)               n="pkgs.cloud-utils pkgs.cdrkit" ;;
-                pgrep|pkill|ps)              n="pkgs.procps" ;;
+                ps)                           n="pkgs.procps" ;;
                 *)                           n="pkgs.$dep" ;;
             esac
             for t in $n; do [[ " ${nixpkgs[*]:-} " == *" $t "* ]] || nixpkgs+=("$t"); done
@@ -118,9 +287,12 @@ check_dependencies() {
     for dep in "${missing[@]}"; do
         case $dep in
             qemu-system-x86_64) pkg="qemu-system-x86" ;;
+            base64|sha256sum|sha512sum) pkg="coreutils" ;;
+            lsblk|mountpoint|findmnt) pkg="util-linux" ;;
+            cpulimit)            pkg="cpulimit" ;;
             qemu-img)           pkg="qemu-utils" ;;
             cloud-localds)      pkg="cloud-image-utils" ;;
-            pgrep|pkill|ps)     pkg="procps" ;;
+            ps)                 pkg="procps" ;;
             *)                  pkg="$dep" ;;
         esac
         [[ " ${pkgs[*]:-} " == *" $pkg "* ]] || pkgs+=("$pkg")
@@ -217,6 +389,7 @@ prepare_uefi_nvram() {
     [[ "${FIRMWARE:-bios}" == "uefi" ]] || return 0
     ensure_ovmf_available || return 1
     UEFI_VARS_FILE="${UEFI_VARS_FILE:-$VM_DIR/$VM_NAME-vars.fd}"
+    [[ ! -L "$UEFI_VARS_FILE" ]] || { print_status "ERROR" "UEFI NVRAM path must not be a symlink."; return 1; }
     if [[ ! -f "$UEFI_VARS_FILE" ]]; then
         if ! cp -- "$OVMF_VARS_TEMPLATE" "$UEFI_VARS_FILE"; then
             print_status "ERROR" "Cannot copy the OVMF variable template to $UEFI_VARS_FILE"
@@ -230,6 +403,18 @@ prepare_uefi_nvram() {
 
 select_accelerator() {
     local choice
+    if [[ "$GHCS_MODE" == "true" ]]; then
+        if kvm_available; then
+            ACCEL="kvm"
+            CPU_MODEL="host"
+            print_status "INFO" "GHCS acceleration: KVM selected automatically."
+        else
+            ACCEL="tcg"
+            CPU_MODEL="max"
+            print_status "INFO" "GHCS acceleration: KVM unavailable; TCG selected automatically."
+        fi
+        return 0
+    fi
     if ! kvm_available; then
         ACCEL="tcg"
         CPU_MODEL="max"
@@ -290,22 +475,32 @@ host_mem_limit_mb() {
 
 # ── validation ────────────────────────────────────────────────────────────────
 validate_input() {
-    local type=$1 value=$2
+    local type=$1 value=$2 amount unit
     case $type in
         "number")
-            if ! [[ "$value" =~ ^[0-9]+$ ]] || (( 10#$value < 1 )); then
-                print_status "ERROR" "Must be a number >= 1"; return 1
+            if ! [[ "$value" =~ ^[0-9]{1,7}$ ]] || (( 10#$value < 256 || 10#$value > 1048576 )); then
+                print_status "ERROR" "Memory must be between 256 and 1048576 MB"; return 1
+            fi ;;
+        "cpus")
+            if ! [[ "$value" =~ ^[0-9]{1,3}$ ]] || (( 10#$value < 1 || 10#$value > 256 )); then
+                print_status "ERROR" "CPU count must be between 1 and 256"; return 1
             fi ;;
         "size")
-            if ! [[ "$value" =~ ^[0-9]+[GgMm]$ ]]; then
-                print_status "ERROR" "Must be a size with unit (e.g., 100G, 512M)"; return 1
+            if ! [[ "$value" =~ ^([0-9]{1,8})([GgMm])$ ]]; then
+                print_status "ERROR" "Must be a size such as 20G or 512M"; return 1
+            fi
+            amount=$((10#${BASH_REMATCH[1]})); unit=${BASH_REMATCH[2]^^}
+            if [[ "$unit" == "G" ]]; then
+                (( amount >= 1 && amount <= 16384 )) || { print_status "ERROR" "Disk size must be at most 16384G"; return 1; }
+            else
+                (( amount >= 512 && amount <= 16777216 )) || { print_status "ERROR" "M-sized disk must be between 512M and 16777216M"; return 1; }
             fi ;;
         "port")
-            if ! [[ "$value" =~ ^[0-9]+$ ]] || [ "$value" -lt 23 ] || [ "$value" -gt 65535 ]; then
+            if ! [[ "$value" =~ ^[0-9]{1,5}$ ]] || (( 10#$value < 23 || 10#$value > 65535 )); then
                 print_status "ERROR" "Must be a valid port number (23-65535)"; return 1
             fi ;;
         "name")
-            if ! [[ "$value" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            if ! [[ "$value" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]; then
                 print_status "ERROR" "VM name can only contain letters, numbers, hyphens, underscores"; return 1
             fi ;;
         "hostname")
@@ -313,31 +508,97 @@ validate_input() {
                 print_status "ERROR" "Hostname: letters, digits and hyphens only (no underscore, no leading/trailing hyphen)"; return 1
             fi ;;
         "username")
-            if ! [[ "$value" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            if ! [[ "$value" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
                 print_status "ERROR" "Username must start with letter/underscore, lowercase only"; return 1
             fi ;;
     esac
     return 0
 }
 
+disk_size_to_bytes() {
+    local size=$1 amount unit
+    [[ "$size" =~ ^([0-9]{1,8})([GgMm])$ ]] || return 1
+    amount=$((10#${BASH_REMATCH[1]}))
+    unit=${BASH_REMATCH[2]^^}
+    if [[ "$unit" == "G" ]]; then
+        printf '%s\n' "$((amount * 1024 * 1024 * 1024))"
+    else
+        printf '%s\n' "$((amount * 1024 * 1024))"
+    fi
+}
+
+image_virtual_size_bytes() {
+    qemu-img info --output=json "$1" 2>/dev/null |
+        sed -nE 's/.*"virtual-size"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' | sed -n '1p'
+}
+
 # ── lock check ────────────────────────────────────────────────────────────────
-# PIDs of qemu processes using this image (matched on the -drive file= argument)
+# Enumerate only QEMU processes launched by this script, then compare NUL-delimited argv exactly.
+qemu_pid_is_binary() {
+    local pid=$1 actual expected
+    expected=$(command -v qemu-system-x86_64 2>/dev/null) || return 1
+    actual=$(readlink -f -- "/proc/$pid/exe" 2>/dev/null) || return 1
+    expected=$(readlink -f -- "$expected" 2>/dev/null) || return 1
+    [[ -n "$actual" && "$actual" == "$expected" ]]
+}
+
+qemu_process_ids() {
+    local cmdline pid executable
+    for cmdline in /proc/[0-9]*/cmdline; do
+        [[ -r "$cmdline" ]] || continue
+        pid=${cmdline#/proc/}
+        pid=${pid%/cmdline}
+        executable=""
+        IFS= read -r -d '' executable < "$cmdline" || true
+        [[ "${executable##*/}" == "qemu-system-x86_64" ]] || continue
+        qemu_pid_is_binary "$pid" || continue
+        printf '%s\n' "$pid"
+    done
+}
+
+qemu_pid_uses_image() {
+    local pid=$1 img=$2 arg needle="file=$2," cmdline="/proc/$1/cmdline"
+    [[ -r "$cmdline" ]] && qemu_pid_is_binary "$pid" || return 1
+    while IFS= read -r -d '' arg; do
+        [[ "$arg" == "$needle"* || "$arg" == "file=$img" ]] && return 0
+    done < "$cmdline"
+    return 1
+}
+
+qemu_pid_matches_vm() {
+    local pid=$1 vm_name=$2 arg previous="" cmdline="/proc/$1/cmdline"
+    [[ -r "$cmdline" ]] && qemu_pid_is_binary "$pid" || return 1
+    while IFS= read -r -d '' arg; do
+        if [[ "$previous" == "-name" && "${arg%%,*}" == "$vm_name" ]]; then return 0; fi
+        previous=$arg
+    done < "$cmdline"
+    return 1
+}
+
 image_qemu_pids() {
-    pgrep -f "qemu-system.*file=$1," 2>/dev/null || true
+    local pid
+    while IFS= read -r pid; do
+        qemu_pid_uses_image "$pid" "$1" && printf '%s\n' "$pid"
+    done < <(qemu_process_ids)
+}
+
+vm_qemu_pids() {
+    local pid vm_name=$1 img_file
+    img_file=$(get_config_field "$VM_DIR/$vm_name.conf" IMG_FILE 2>/dev/null || true)
+    [[ "$img_file" == "$VM_DIR/$vm_name.img" ]] || return 0
+    while IFS= read -r pid; do
+        qemu_pid_matches_vm "$pid" "$vm_name" && qemu_pid_uses_image "$pid" "$img_file" && printf '%s\n' "$pid"
+    done < <(qemu_process_ids)
 }
 
 check_image_lock() {
     local img_file=$1
     local vm_name=$2
     local pid
-    pid=$(image_qemu_pids "$img_file" | head -1 || true)
-
-    if [[ -n "$pid" ]]; then
+    while IFS= read -r pid; do
         print_status "WARN" "🔒 Image file $img_file is already in use by another QEMU process"
         print_status "INFO" "🔍 Process ID using the image: $pid"
-        local pid_args
-        pid_args=$(ps -p "$pid" -o args= 2>/dev/null || true)
-        if grep -qE "$(vm_pattern "$vm_name")" <<<"$pid_args"; then
+        if qemu_pid_matches_vm "$pid" "$vm_name" && qemu_pid_uses_image "$pid" "$img_file"; then
             print_status "INFO" "🤔 This appears to be the same VM already running"
             read -rp "$(print_status "INPUT" "🔄 Kill existing process and restart? (y/N): ")" kill_choice
             if [[ "$kill_choice" =~ ^[Yy]$ ]]; then
@@ -353,7 +614,7 @@ check_image_lock() {
         fi
         print_status "ERROR" "🚫 Another QEMU instance is using this image"
         return 1
-    fi
+    done < <(image_qemu_pids "$img_file")
 
     local lock_file="${img_file}.lock"
     if [[ -f "$lock_file" ]]; then
@@ -373,54 +634,167 @@ check_image_lock() {
 }
 
 # ── conf helpers ──────────────────────────────────────────────────────────────
+config_key_allowed() {
+    case "$1" in
+        VM_NAME|OS_TYPE|CODENAME|IMG_URL|HOSTNAME|USERNAME|DISK_SIZE|MEMORY|CPUS|SSH_PORT|GUI_MODE|PORT_FORWARDS|IMG_FILE|SEED_FILE|CREATED|ACCEL|CPU_MODEL|FIRMWARE|UEFI_VARS_FILE)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+decode_legacy_config_value() {
+    local encoded=$1 decoded="" i ch
+    for (( i=0; i<${#encoded}; i++ )); do
+        ch=${encoded:i:1}
+        if [[ "$ch" == "\\" ]]; then
+            (( i + 1 < ${#encoded} )) || return 1
+            ((i+=1))
+            decoded+=${encoded:i:1}
+        else
+            [[ "$ch" =~ ^[a-zA-Z0-9_./,:@%+=-]$ ]] || return 1
+            decoded+=$ch
+        fi
+    done
+    printf '%s' "$decoded"
+}
+
+get_config_field() {
+    local file=$1 wanted=$2 first_key first_value line key encoded decoded
+    IFS='=' read -r first_key first_value < "$file" || return 1
+    if [[ "$first_key" == "FORMAT" ]]; then
+        [[ "$first_value" == "base64-v1" ]] || return 1
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" == FORMAT=* ]] && continue
+            [[ "$line" == *=* ]] || return 1
+            key=${line%%=*}
+            encoded=${line#*=}
+            [[ "$key" == "$wanted" ]] || continue
+            config_key_allowed "$key" || return 1
+            [[ "$encoded" =~ ^[A-Za-z0-9+/]*={0,2}$ ]] || return 1
+            decoded=$(printf '%s' "$encoded" | base64 --decode 2>/dev/null) || return 1
+            printf '%s' "$decoded"
+            return 0
+        done < "$file"
+    else
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" ]] && continue
+            [[ "$line" == *=* ]] || return 1
+            key=${line%%=*}
+            encoded=${line#*=}
+            [[ "$key" == "$wanted" ]] || continue
+            [[ "$key" == "PASSWORD" ]] && return 1
+            config_key_allowed "$key" || return 1
+            decode_legacy_config_value "$encoded"
+            return $?
+        done < "$file"
+    fi
+    return 1
+}
+
 load_vm_config() {
     local vm_name=$1
     local config_file="$VM_DIR/$vm_name.conf"
-    if [[ -f "$config_file" ]]; then
-        unset VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME PASSWORD \
-              DISK_SIZE MEMORY CPUS SSH_PORT GUI_MODE PORT_FORWARDS \
-              IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE
-        # shellcheck source=/dev/null
-        source "$config_file"
-        # defaults for older .conf files (set -u safe)
-        ACCEL="${ACCEL:-}"
-        CPU_MODEL="${CPU_MODEL:-}"
-        FIRMWARE="${FIRMWARE:-bios}"
-        UEFI_VARS_FILE="${UEFI_VARS_FILE:-}"
-        PORT_FORWARDS="${PORT_FORWARDS:-}"
-        GUI_MODE="${GUI_MODE:-false}"
-        return 0
-    else
+    local first_key="" first_value="" line key encoded value is_v2=false
+    local -A seen=()
+    if [[ ! -f "$config_file" || -L "$config_file" ]]; then
         print_status "ERROR" "📂 Configuration for VM '$vm_name' not found"
         return 1
     fi
+    validate_input "name" "$vm_name" || return 1
+    IFS='=' read -r first_key first_value < "$config_file" || true
+    if [[ "$first_key" == "FORMAT" ]]; then
+        [[ "$first_value" == "base64-v1" ]] || { print_status "ERROR" "Unsupported VM config format."; return 1; }
+        is_v2=true
+    fi
+
+    unset VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME PASSWORD \
+          DISK_SIZE MEMORY CPUS SSH_PORT GUI_MODE PORT_FORWARDS \
+          IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" ]] && continue
+        [[ "$line" == *=* ]] || { print_status "ERROR" "Malformed VM config line."; return 1; }
+        key=${line%%=*}
+        encoded=${line#*=}
+        if [[ "$key" == "FORMAT" && "$is_v2" == "true" ]]; then continue; fi
+        # Passwords in legacy files are intentionally ignored; they are never loaded or re-saved.
+        if [[ "$key" == "PASSWORD" && "$is_v2" == "false" ]]; then continue; fi
+        if ! config_key_allowed "$key" || [[ -n "${seen[$key]:-}" ]]; then
+            print_status "ERROR" "Invalid or duplicate field in VM config."
+            return 1
+        fi
+        seen[$key]=1
+        if [[ "$is_v2" == "true" ]]; then
+            [[ "$encoded" =~ ^[A-Za-z0-9+/]*={0,2}$ ]] || { print_status "ERROR" "Malformed VM config value."; return 1; }
+            value=$(printf '%s' "$encoded" | base64 --decode 2>/dev/null) || { print_status "ERROR" "Cannot decode VM config value."; return 1; }
+        else
+            value=$(decode_legacy_config_value "$encoded") || { print_status "ERROR" "Legacy VM config contains unsupported quoting; back up and recreate it."; return 1; }
+        fi
+        printf -v "$key" '%s' "$value"
+    done < "$config_file"
+
+    ACCEL="${ACCEL:-}"
+    CPU_MODEL="${CPU_MODEL:-}"
+    FIRMWARE="${FIRMWARE:-bios}"
+    UEFI_VARS_FILE="${UEFI_VARS_FILE:-}"
+    PORT_FORWARDS="${PORT_FORWARDS:-}"
+    PORT_FORWARDS="${PORT_FORWARDS//[[:space:]]/}"
+    GUI_MODE="${GUI_MODE:-false}"
+    PASSWORD=""
+
+    if [[ "$GHCS_MODE" == "true" ]]; then
+        MEMORY=2048
+        CPUS=2
+    fi
+
+    [[ "${VM_NAME:-}" == "$vm_name" && "${IMG_URL:-}" == https://* ]] || { print_status "ERROR" "VM config identity or image URL is invalid."; return 1; }
+    validate_input "hostname" "${HOSTNAME:-}" || return 1
+    validate_input "username" "${USERNAME:-}" || return 1
+    validate_input "size" "${DISK_SIZE:-}" || return 1
+    validate_input "number" "${MEMORY:-}" || return 1
+    validate_input "cpus" "${CPUS:-}" || return 1
+    validate_input "port" "${SSH_PORT:-}" || return 1
+    SSH_PORT=$((10#$SSH_PORT))
+    validate_port_forwards "$PORT_FORWARDS" || { print_status "ERROR" "Invalid port-forward config."; return 1; }
+    [[ "$GUI_MODE" == true || "$GUI_MODE" == false ]] || { print_status "ERROR" "Invalid GUI setting in VM config."; return 1; }
+    [[ -z "$ACCEL" || "$ACCEL" == kvm || "$ACCEL" == tcg ]] || { print_status "ERROR" "Invalid accelerator in VM config."; return 1; }
+    [[ -z "$CPU_MODEL" || "$CPU_MODEL" == host || "$CPU_MODEL" == max ]] || { print_status "ERROR" "Invalid CPU model in VM config."; return 1; }
+    [[ "$FIRMWARE" == bios || "$FIRMWARE" == uefi ]] || { print_status "ERROR" "Invalid firmware in VM config."; return 1; }
+    [[ "${IMG_FILE:-}" == "$VM_DIR/$vm_name.img" && "${SEED_FILE:-}" == "$VM_DIR/$vm_name-seed.iso" ]] || { print_status "ERROR" "VM config contains an unexpected file path."; return 1; }
+    [[ -z "$UEFI_VARS_FILE" || "$UEFI_VARS_FILE" == "$VM_DIR/$vm_name-vars.fd" ]] || { print_status "ERROR" "VM config contains an unexpected NVRAM path."; return 1; }
+    [[ ! -L "$IMG_FILE" && ! -L "$SEED_FILE" && ( -z "$UEFI_VARS_FILE" || ! -L "$UEFI_VARS_FILE" ) ]] || { print_status "ERROR" "VM artifact paths must not be symlinks."; return 1; }
+    if [[ "$is_v2" == "false" ]]; then
+        print_status "INFO" "Migrating legacy VM config to the safe format; saved passwords are discarded."
+        save_vm_config || return 1
+    fi
+    return 0
 }
 
 save_vm_config() {
-    mkdir -p "$VM_DIR"
-    local f="$VM_DIR/$VM_NAME.conf" k
-    : > "$f"
-    for k in VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME PASSWORD \
-             DISK_SIZE MEMORY CPUS SSH_PORT GUI_MODE PORT_FORWARDS \
-             IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE; do
-        printf '%s=%q\n' "$k" "${!k:-}" >> "$f"
+    mkdir -p -- "$VM_DIR"
+    local f="$VM_DIR/$VM_NAME.conf" tmp k encoded
+    local -a keys=(VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME DISK_SIZE MEMORY CPUS SSH_PORT GUI_MODE PORT_FORWARDS IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE)
+    tmp=$(mktemp "$VM_DIR/.$VM_NAME.conf.XXXXXX") || return 1
+    chmod 600 -- "$tmp"
+    printf 'FORMAT=base64-v1\n' > "$tmp"
+    for k in "${keys[@]}"; do
+        encoded=$(printf '%s' "${!k:-}" | base64 | tr -d '\n')
+        printf '%s=%s\n' "$k" "$encoded" >> "$tmp"
     done
-    chmod 600 "$f"
+    mv -f -- "$tmp" "$f"
+    chmod 600 -- "$f"
     print_status "SUCCESS" "💾 Configuration saved to $f"
 }
 
 conf_set() {
-    local file="$1" key="$2" value="$3" q tmp
-    printf -v q '%q' "$value"
-    if [[ -f "$file" ]] && grep -q "^${key}=" "$file"; then
-        tmp=$(mktemp)
-        grep -v "^${key}=" "$file" > "$tmp" || true
-        echo "${key}=${q}" >> "$tmp"
-        cat "$tmp" > "$file"
-        rm -f "$tmp"
-    else
-        echo "${key}=${q}" >> "$file"
-    fi
+    local file=$1 key=$2 value=$3 vm_name=${1##*/}
+    vm_name=${vm_name%.conf}
+    load_vm_config "$vm_name" || return 1
+    case "$key" in
+        ACCEL) ACCEL=$value ;;
+        CPU_MODEL) CPU_MODEL=$value ;;
+        *) print_status "ERROR" "Unsupported config field update."; return 1 ;;
+    esac
+    save_vm_config
 }
 
 # ── VM discovery ──────────────────────────────────────────────────────────────
@@ -431,11 +805,6 @@ get_vm_list() {
         f=${f##*/}
         echo "${f%.conf}"
     done | sort
-}
-
-# regex matching exactly this VM's qemu process (by -name or by image path)
-vm_pattern() {
-    echo "qemu-system.*(-name $1( |,)|/$1\.img)"
 }
 
 # wait up to N seconds for a pid to disappear
@@ -483,17 +852,17 @@ PY
 }
 
 is_vm_running() {
-    pgrep -f "$(vm_pattern "$1")" >/dev/null 2>&1
+    [[ -n "$(vm_qemu_pids "$1")" ]]
 }
 
 # hard kill: SIGTERM, wait, then SIGKILL
 kill_vm_process() {
-    local vm_name=$1
-    pkill -f "$(vm_pattern "$vm_name")" || true
-    if ! wait_vm_exit "$vm_name" 5; then
-        pkill -9 -f "$(vm_pattern "$vm_name")" || true
-        wait_vm_exit "$vm_name" 3 || true
-    fi
+    local vm_name=$1 pid
+    while IFS= read -r pid; do
+        kill "$pid" 2>/dev/null || true
+        if ! wait_pid_exit "$pid" 5; then kill -9 "$pid" 2>/dev/null || true; fi
+    done < <(vm_qemu_pids "$vm_name")
+    wait_vm_exit "$vm_name" 3 || true
 }
 
 port_listening() {
@@ -509,15 +878,40 @@ port_listening() {
     grep -qE "[:.]${port}[[:space:]]" <<<"$out"
 }
 
-# is this SSH port already used by another VM's config (or by a listener)?
-ssh_port_taken() {
-    local port=$1 self=${2:-} f other
+# is this host port used by a listener, another VM's SSH port, or its forwards?
+host_port_taken() {
+    local port=$1 self=${2:-} f other configured_port configured_forwards mapping configured_host
+    local -a mappings=()
     if port_listening "$port"; then return 0; fi
     for f in "$VM_DIR"/*.conf; do
         [[ -f "$f" ]] || continue
         other=$(basename "$f" .conf)
         [[ "$other" == "$self" ]] && continue
-        if grep -qE "^SSH_PORT=['\"]?${port}['\"]?$" "$f"; then return 0; fi
+        configured_port=$(get_config_field "$f" SSH_PORT 2>/dev/null || true)
+        if [[ "$configured_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$configured_port == 10#$port )); then return 0; fi
+        configured_forwards=$(get_config_field "$f" PORT_FORWARDS 2>/dev/null || true)
+        IFS=',' read -ra mappings <<< "$configured_forwards"
+        for mapping in "${mappings[@]}"; do
+            [[ "$mapping" =~ ^([0-9]{1,5}):[0-9]{1,5}$ ]] || continue
+            configured_host=$((10#${BASH_REMATCH[1]}))
+            (( configured_host == port )) && return 0
+        done
+    done
+    return 1
+}
+
+ssh_port_taken() { host_port_taken "$@"; }
+
+port_forwards_taken() {
+    local forwards=$1 self=${2:-} mapping host_port
+    [[ -z "$forwards" ]] && return 1
+    local -a mappings=()
+    IFS=',' read -ra mappings <<< "$forwards"
+    for mapping in "${mappings[@]}"; do
+        [[ "$mapping" =~ ^([0-9]{1,5}):[0-9]{1,5}$ ]] || return 1
+        host_port=$((10#${BASH_REMATCH[1]}))
+        if [[ "${SSH_PORT:-}" =~ ^[0-9]{1,5}$ ]] && (( host_port == 10#$SSH_PORT )); then return 0; fi
+        host_port_taken "$host_port" "$self" && return 0
     done
     return 1
 }
@@ -569,7 +963,6 @@ show_vm_info() {
     echo "🌍 OS:            $OS_TYPE"
     echo "🏷️  Hostname:      $HOSTNAME"
     echo "👤 Username:      $USERNAME"
-    echo "🔑 Password:      $PASSWORD"
     echo "🔌 SSH Port:      $SSH_PORT"
     echo "🧠 Memory:        ${MEMORY} MB"
     echo "⚡ CPUs:          $CPUS"
@@ -636,7 +1029,7 @@ build_seed_image() {
         print_status "ERROR" "❌ No tool to build the seed ISO (need cloud-localds, genisoimage, mkisofs or xorriso)"
         return 1
     fi
-    tmpd=$(mktemp -d) || return 1
+    tmpd=$(mktemp -d "$VM_DIR/.seed-build.XXXXXX") || return 1
     cp "$ud" "$tmpd/user-data"
     cp "$md" "$tmpd/meta-data"
     if [[ "$mk" == "xorriso" ]]; then
@@ -649,25 +1042,32 @@ build_seed_image() {
 }
 
 create_seed_iso() {
-    local ud="/tmp/vm-user-data-$$"
-    local md="/tmp/vm-meta-data-$$"
+    local tmpd ud md seed_tmp password_hash password_input=${PASSWORD:-}
+    (( ${#password_input} >= 12 )) || { print_status "ERROR" "Password must contain at least 12 characters."; return 1; }
+    tmpd=$(mktemp -d "$VM_DIR/.seed.XXXXXX") || return 1
+    chmod 700 -- "$tmpd"
+    ud="$tmpd/user-data"
+    md="$tmpd/meta-data"
+    seed_tmp="$tmpd/seed.iso"
+    password_hash=$(printf '%s' "$PASSWORD" | openssl passwd -6 -stdin | tr -d '\n') || {
+        rm -rf -- "$tmpd"
+        print_status "ERROR" "Failed to hash the VM password."
+        return 1
+    }
+    PASSWORD=""
+    [[ "$password_hash" =~ ^\$6\$[A-Za-z0-9./$]+$ ]] || { rm -rf -- "$tmpd"; return 1; }
 
     cat > "$ud" <<EOF
 #cloud-config
 hostname: $HOSTNAME
 ssh_pwauth: true
-disable_root: false
+disable_root: true
 users:
   - name: $USERNAME
-    sudo: ALL=(ALL) NOPASSWD:ALL
+    sudo: "ALL=(ALL) ALL"
     shell: /bin/bash
     lock_passwd: false
-    passwd: $(printf '%s' "$PASSWORD" | openssl passwd -6 -stdin | tr -d '\n')
-chpasswd:
-  list: |
-    root:$PASSWORD
-    $USERNAME:$PASSWORD
-  expire: false
+    passwd: '$password_hash'
 EOF
 
     cat > "$md" <<EOF
@@ -675,13 +1075,30 @@ instance-id: iid-$VM_NAME-$(date +%s)
 local-hostname: $HOSTNAME
 EOF
 
-    if ! build_seed_image "$SEED_FILE" "$ud" "$md"; then
+    if ! build_seed_image "$seed_tmp" "$ud" "$md"; then
         print_status "ERROR" "❌ Failed to create cloud-init seed image"
-        rm -f "$ud" "$md"
+        rm -rf -- "$tmpd"
         return 1
     fi
-    rm -f "$ud" "$md"
+    chmod 600 -- "$seed_tmp"
+    if ! mv -f -- "$seed_tmp" "$SEED_FILE"; then
+        print_status "ERROR" "Cannot safely install the cloud-init seed image."
+        rm -rf -- "$tmpd"
+        return 1
+    fi
+    rm -rf -- "$tmpd"
     return 0
+}
+
+prompt_vm_password() {
+    local prompt=${1:-"VM password (minimum 12 characters): "}
+    while true; do
+        read -rsp "$prompt" PASSWORD
+        echo
+        if (( ${#PASSWORD} >= 12 )); then return 0; fi
+        PASSWORD=""
+        print_status "ERROR" "Password must contain at least 12 characters."
+    done
 }
 
 # ── create VM ─────────────────────────────────────────────────────────────────
@@ -704,7 +1121,7 @@ create_new_vm() {
         if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#OS_OPTIONS[@]}" ]; then
             os="${os_options[$choice]}"
             IFS='|' read -r OS_TYPE CODENAME IMG_URL \
-                DEFAULT_HOSTNAME DEFAULT_USERNAME DEFAULT_PASSWORD \
+                DEFAULT_HOSTNAME DEFAULT_USERNAME EXPECTED_CHECKSUM \
                 <<< "${OS_OPTIONS[$os]}"
             break
         else
@@ -738,41 +1155,38 @@ create_new_vm() {
         validate_input "username" "$USERNAME" && break
     done
 
-    # password
-    while true; do
-        read -rsp "$(print_status "INPUT" "🔑 Enter password (default: $DEFAULT_PASSWORD): ")" PASSWORD
-        PASSWORD="${PASSWORD:-$DEFAULT_PASSWORD}"
-        echo
-        [[ -n "$PASSWORD" ]] && break
-        print_status "ERROR" "❌ Password cannot be empty"
-    done
+    # Require a non-default password; it is used only to create the cloud-init seed and is never saved.
+    prompt_vm_password "$(print_status "INPUT" "🔑 Enter password (minimum 12 characters): ")"
 
-    # disk size
-    while true; do
-        read -rp "$(print_status "INPUT" "💾 Disk size (default: 20G): ")" DISK_SIZE
-        DISK_SIZE="${DISK_SIZE:-20G}"
-        validate_input "size" "$DISK_SIZE" && break
-    done
-
-    # memory
-    while true; do
-        read -rp "$(print_status "INPUT" "🧠 Memory in MB (default: 2048): ")" MEMORY
-        MEMORY="${MEMORY:-2048}"
-        validate_input "number" "$MEMORY" && break
-    done
-
-    # CPUs
-    while true; do
-        read -rp "$(print_status "INPUT" "⚡ Number of CPUs (default: 2): ")" CPUS
-        CPUS="${CPUS:-2}"
-        validate_input "number" "$CPUS" && break
-    done
+    if [[ "$GHCS_MODE" == "true" ]]; then
+        DISK_SIZE="20G"
+        MEMORY=2048
+        CPUS=2
+        print_status "INFO" "GHCS defaults: disk 20G, RAM 2048 MB, 2 CPUs."
+    else
+        while true; do
+            read -rp "$(print_status "INPUT" "💾 Disk size (default: 20G): ")" DISK_SIZE
+            DISK_SIZE="${DISK_SIZE:-20G}"
+            validate_input "size" "$DISK_SIZE" && break
+        done
+        while true; do
+            read -rp "$(print_status "INPUT" "🧠 Memory in MB (default: 2048): ")" MEMORY
+            MEMORY="${MEMORY:-2048}"
+            validate_input "number" "$MEMORY" && break
+        done
+        while true; do
+            read -rp "$(print_status "INPUT" "⚡ Number of CPUs (default: 2): ")" CPUS
+            CPUS="${CPUS:-2}"
+            validate_input "cpus" "$CPUS" && break
+        done
+    fi
 
     # SSH port
     while true; do
         read -rp "$(print_status "INPUT" "🔌 SSH Port (default: 2222): ")" SSH_PORT
         SSH_PORT="${SSH_PORT:-2222}"
         validate_input "port" "$SSH_PORT" || continue
+        SSH_PORT=$((10#$SSH_PORT))
         if ssh_port_taken "$SSH_PORT"; then
             print_status "ERROR" "🚫 Port $SSH_PORT is already in use (listener or another VM)"
             continue
@@ -792,7 +1206,18 @@ create_new_vm() {
     done
 
     # extra port forwards
-    read -rp "$(print_status "INPUT" "🌐 Additional port forwards (e.g., 8080:80,8443:443 — Enter for none): ")" PORT_FORWARDS
+    while true; do
+        read -rp "$(print_status "INPUT" "🌐 Additional port forwards (e.g., 8080:80,8443:443 — Enter for none): ")" PORT_FORWARDS
+        PORT_FORWARDS=${PORT_FORWARDS//[[:space:]]/}
+        if validate_port_forwards "$PORT_FORWARDS"; then
+            if port_forwards_taken "$PORT_FORWARDS" "$VM_NAME"; then
+                print_status "ERROR" "At least one forwarded host port conflicts with the SSH port, another VM, or a listening service."
+                continue
+            fi
+            break
+        fi
+        print_status "ERROR" "Use host:guest mappings with valid ports, separated by commas."
+    done
 
     select_accelerator
     select_firmware || return 1
@@ -807,34 +1232,75 @@ create_new_vm() {
 
 # ── setup VM image ────────────────────────────────────────────────────────────
 setup_vm_image() {
+    if [[ -L "$IMG_FILE" || -L "$SEED_FILE" ]]; then
+        print_status "ERROR" "VM image and seed paths must not be symlinks."
+        return 1
+    fi
     mkdir -p "$VM_DIR"
     print_status "INFO" "📥 Downloading and preparing image..."
 
-    local tmp_dl="${IMG_FILE}.download.tmp"
+    local tmp_dl actual_digest checksum_algorithm expected_digest
     if [[ ! -f "$IMG_FILE" ]]; then
         print_status "INFO" "🌐 Downloading image from $IMG_URL..."
+        tmp_dl=$(mktemp "$VM_DIR/.${VM_NAME}.download.XXXXXX") || return 1
+        chmod 600 -- "$tmp_dl"
         if ! wget --tries=3 --timeout=30 --progress=bar:force "$IMG_URL" -O "$tmp_dl"; then
             print_status "ERROR" "❌ Failed to download image from $IMG_URL"
-            rm -f "$tmp_dl"
+            rm -f -- "$tmp_dl"
             return 1
         fi
-        mv "$tmp_dl" "$IMG_FILE"
+        if [[ -n "${EXPECTED_CHECKSUM:-}" ]]; then
+            IFS=':' read -r checksum_algorithm expected_digest <<< "$EXPECTED_CHECKSUM"
+            case "$checksum_algorithm:$expected_digest" in
+                sha256:[a-f0-9][a-f0-9]*) [[ "$expected_digest" =~ ^[a-f0-9]{64}$ ]] || checksum_algorithm="" ;;
+                sha512:[a-f0-9][a-f0-9]*) [[ "$expected_digest" =~ ^[a-f0-9]{128}$ ]] || checksum_algorithm="" ;;
+                *) checksum_algorithm="" ;;
+            esac
+            if [[ -z "$checksum_algorithm" ]]; then
+                print_status "ERROR" "Invalid built-in checksum for the selected image."
+                rm -f -- "$tmp_dl"
+                return 1
+            fi
+            actual_digest=$("${checksum_algorithm}sum" -- "$tmp_dl") || { rm -f -- "$tmp_dl"; return 1; }
+            actual_digest=${actual_digest%% *}
+            if [[ "$actual_digest" != "$expected_digest" ]]; then
+                print_status "ERROR" "Downloaded image checksum does not match the pinned upstream digest; the file was discarded."
+                rm -f -- "$tmp_dl"
+                return 1
+            fi
+            print_status "SUCCESS" "Verified downloaded image ${checksum_algorithm^^}."
+        fi
+        mv -- "$tmp_dl" "$IMG_FILE"
     else
         print_status "INFO" "✅ Image file already exists. Skipping download."
     fi
 
+    chmod 600 -- "$IMG_FILE"
+
     # convert to raw in-place
     ensure_raw "$IMG_FILE" || return 1
 
-    # resize (grow only — never wipes an existing disk)
+    # resize only after comparing virtual size; never shrink a disk silently.
+    local target_size current_size
+    target_size=$(disk_size_to_bytes "$DISK_SIZE") || return 1
+    current_size=$(image_virtual_size_bytes "$IMG_FILE") || current_size=""
+    if ! [[ "$current_size" =~ ^[0-9]+$ ]]; then
+        print_status "ERROR" "Cannot read the image virtual size; refusing to resize it."
+        return 1
+    fi
+    if (( target_size < current_size )); then
+        print_status "ERROR" "Requested disk size $DISK_SIZE is smaller than the image's current virtual size; no resize was made."
+        return 1
+    fi
     if ! qemu-img resize -f raw "$IMG_FILE" "$DISK_SIZE"; then
-        print_status "WARN" "⚠️  Could not resize image to $DISK_SIZE (shrinking is not supported) — keeping current size"
+        print_status "ERROR" "Could not resize image to $DISK_SIZE; no disk reduction was attempted."
+        return 1
     fi
 
     create_seed_iso || return 1
 
     print_status "SUCCESS" "🎉 VM '$VM_NAME' created successfully."
-    print_status "INFO" "🔑 Login: username=$USERNAME  password=$PASSWORD"
+    print_status "INFO" "Login: username=$USERNAME; password is the one entered during creation."
     print_status "INFO" "🔌 SSH: ssh -p $SSH_PORT $USERNAME@localhost"
 }
 
@@ -860,6 +1326,16 @@ stop_vm() {
     print_status "SUCCESS" "✅ VM $vm_name stopped"
 }
 
+run_qemu_command() {
+    local use_limit=$1 limit=$2
+    shift 2
+    if [[ "$use_limit" == "true" ]]; then
+        cpulimit --limit="$limit" -- "$@"
+    else
+        "$@"
+    fi
+}
+
 # ── start VM ──────────────────────────────────────────────────────────────────
 start_vm() {
     local vm_name=$1
@@ -881,16 +1357,21 @@ start_vm() {
         print_status "ERROR" "🔒 Cannot start VM: Image file is locked by another process"
         read -rp "$(print_status "INPUT" "🔄 Do you want to force kill all QEMU processes using this image? (y/N): ")" force_kill
         if [[ "$force_kill" =~ ^[Yy]$ ]]; then
-            pkill -f "qemu-system.*$IMG_FILE" || true
-            sleep 2
-            if pgrep -f "qemu-system.*$IMG_FILE" >/dev/null; then
-                pkill -9 -f "qemu-system.*$IMG_FILE" || true
-            fi
+            local image_pid
+            while IFS= read -r image_pid; do
+                kill "$image_pid" 2>/dev/null || true
+                if ! wait_pid_exit "$image_pid" 5; then kill -9 "$image_pid" 2>/dev/null || true; fi
+            done < <(image_qemu_pids "$IMG_FILE")
             rm -f "${IMG_FILE}.lock" 2>/dev/null || true
             print_status "SUCCESS" "✅ Terminated processes using the image"
         else
             return 1
         fi
+    fi
+
+    if ssh_port_taken "$SSH_PORT" "$vm_name" || port_forwards_taken "$PORT_FORWARDS" "$vm_name"; then
+        print_status "ERROR" "A configured SSH or forwarded host port is in use; resolve the conflict before starting this VM."
+        return 1
     fi
 
     # sanity checks
@@ -899,14 +1380,27 @@ start_vm() {
         return 1
     fi
     if [[ ! -f "$SEED_FILE" ]]; then
-        print_status "WARN" "⚠️  Seed file not found, recreating..."
+        print_status "WARN" "Seed file is missing. Re-enter the VM password to recreate it."
+        prompt_vm_password
         create_seed_iso || return 1
     fi
 
     # Keep the accelerator selected at creation; only fall back if KVM is no longer available.
     local accel cpu_model disk_cache aio_mode
 
-    if [[ "${ACCEL:-}" == "tcg" ]]; then
+    if [[ "$GHCS_MODE" == "true" ]] && kvm_available; then
+        accel="kvm"
+        cpu_model="host"
+        disk_cache="none"
+        aio_mode="native"
+        print_status "INFO" "GHCS selected KVM automatically."
+    elif [[ "$GHCS_MODE" == "true" ]]; then
+        accel="tcg"
+        cpu_model="max"
+        disk_cache="writeback"
+        aio_mode="threads"
+        print_status "INFO" "GHCS selected TCG automatically because KVM is unavailable."
+    elif [[ "${ACCEL:-}" == "tcg" ]]; then
         accel="tcg"
         cpu_model="max"
         disk_cache="writeback"
@@ -933,6 +1427,7 @@ start_vm() {
     fi
 
     local machine_type="pc"
+    [[ "$accel" == "kvm" ]] && machine_type="q35"
     FIRMWARE="${FIRMWARE:-bios}"
     case "$FIRMWARE" in
         bios) ;;
@@ -958,7 +1453,11 @@ start_vm() {
     local host_mb
     host_mb=$(host_mem_limit_mb)
     if (( host_mb > 0 && MEMORY > host_mb )); then
-        print_status "WARN" "⚠️  VM wants ${MEMORY}MB but only ~${host_mb}MB is available — QEMU may be killed. Lower MEMORY via Edit."
+        if [[ "$GHCS_MODE" == "true" ]]; then
+            print_status "WARN" "⚠️  VM wants ${MEMORY}MB but only ~${host_mb}MB is available — QEMU may be killed by the container."
+        else
+            print_status "WARN" "⚠️  VM wants ${MEMORY}MB but only ~${host_mb}MB is available — QEMU may be killed. Lower MEMORY via Edit."
+        fi
     fi
 
     # patch conf
@@ -1051,21 +1550,29 @@ start_vm() {
         -rtc base=utc,clock=host
     )
 
-    if [[ -z "$BIND_ADDR" && "$PASSWORD" == "${OS_TYPE}123" ]]; then
-        print_status "WARN" "⚠️  Default password + SSH port open on all interfaces — change it (Edit) or run with BIND_ADDR=127.0.0.1"
+    if [[ "$BIND_ADDR" == "0.0.0.0" ]]; then
+        print_status "WARN" "SSH forwarding is exposed on all IPv4 interfaces; use BIND_ADDR=127.0.0.1 to restrict it."
     fi
 
     # announce
     echo
     echo "📊 VM: $vm_name | accel: $accel | cpu: $cpu_model | RAM: ${MEMORY}MB | CPUs: $CPUS | disk: raw+virtio"
     print_status "INFO" "🔌 SSH: ssh -p ${SSH_PORT} ${USERNAME}@localhost"
-    print_status "INFO" "🔑 Password: $PASSWORD"
     echo
 
     # fire
     rm -f "$(monitor_sock "$vm_name")"
+    local use_cpulimit=false cpu_limit=0
+    if [[ "$accel" == "kvm" ]]; then
+        use_cpulimit=true
+        cpu_limit=${CPULIMIT_PERCENT:-$((CPUS * 100))}
+        if ! [[ "$cpu_limit" =~ ^[0-9]{1,6}$ ]] || (( 10#$cpu_limit < 1 || 10#$cpu_limit > 100000 )); then
+            print_status "ERROR" "CPULIMIT_PERCENT must be an integer from 1 to 100000."
+            return 1
+        fi
+    fi
     local t0=$SECONDS rc=0
-    "${qemu_cmd[@]}" || rc=$?
+    run_qemu_command "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     if (( rc != 0 )) && $gpu3d_enabled && (( SECONDS - t0 < 15 )); then
         print_status "WARN" "VirGL/OpenGL startup failed — retrying with the 2D virtio-gpu-pci device"
         local -a gpu_fallback_cmd=()
@@ -1080,7 +1587,7 @@ start_vm() {
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
         t0=$SECONDS
-        "${qemu_cmd[@]}" || rc=$?
+        run_qemu_command "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
     if (( rc != 0 )) && [[ "$accel" == "kvm" ]] && (( SECONDS - t0 < 15 )); then
         print_status "WARN" "⚠️  QEMU failed to start with KVM — retrying with TCG (software emulation)"
@@ -1094,12 +1601,13 @@ start_vm() {
             prev="$el"
         done
         qemu_cmd=( "${tcg_cmd[@]}" )
+        use_cpulimit=false
         conf_set "$VM_DIR/$vm_name.conf" ACCEL "tcg"
         conf_set "$VM_DIR/$vm_name.conf" CPU_MODEL "max"
         rm -f "$(monitor_sock "$vm_name")"
         rc=0
         t0=$SECONDS
-        "${qemu_cmd[@]}" || rc=$?
+        run_qemu_command "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
     fi
     if (( rc != 0 )); then
         print_status "ERROR" "❌ QEMU exited with error (code $rc)"
@@ -1130,8 +1638,10 @@ edit_vm_config() {
         echo "  2) Username        ($USERNAME)"
         echo "  3) Password"
         echo "  4) SSH port        ($SSH_PORT)"
-        echo "  5) Memory (MB)     ($MEMORY)"
-        echo "  6) CPUs            ($CPUS)"
+        if [[ "$GHCS_MODE" != "true" ]]; then
+            echo "  5) Memory (MB)     ($MEMORY)"
+            echo "  6) CPUs            ($CPUS)"
+        fi
         echo "  7) GUI mode        ($GUI_MODE)"
         echo "  8) Port forwards   (${PORT_FORWARDS:-none})"
         echo "  0) Back"
@@ -1142,43 +1652,62 @@ edit_vm_config() {
                 if $running; then print_status "ERROR" "❌ Stop the VM first (its cloud-init seed is in use)"; continue; fi
                 read -rp "$(print_status "INPUT" "🏠 New hostname: ")" new
                 if validate_input "hostname" "$new"; then
-                    HOSTNAME="$new"; save_vm_config; create_seed_iso || true
+                    prompt_vm_password "Password for the regenerated cloud-init seed (minimum 12 characters): "
+                    HOSTNAME="$new"
+                    if create_seed_iso; then save_vm_config; else PASSWORD=""; fi
                 fi ;;
             2)
                 if $running; then print_status "ERROR" "❌ Stop the VM first (its cloud-init seed is in use)"; continue; fi
                 read -rp "$(print_status "INPUT" "👤 New username: ")" new
                 if validate_input "username" "$new"; then
-                    USERNAME="$new"; save_vm_config; create_seed_iso || true
+                    prompt_vm_password "Password for the regenerated cloud-init seed (minimum 12 characters): "
+                    USERNAME="$new"
+                    if create_seed_iso; then save_vm_config; else PASSWORD=""; fi
                 fi ;;
             3)
                 if $running; then print_status "ERROR" "❌ Stop the VM first (its cloud-init seed is in use)"; continue; fi
-                read -rsp "$(print_status "INPUT" "🔑 New password: ")" new; echo
-                if [[ -n "$new" ]]; then
-                    PASSWORD="$new"; save_vm_config; create_seed_iso || true
+                read -rsp "$(print_status "INPUT" "🔑 New password (minimum 12 characters): ")" new; echo
+                if (( ${#new} >= 12 )); then
+                    PASSWORD="$new"
+                    new=""
+                    if create_seed_iso; then save_vm_config; else PASSWORD=""; fi
                 else
-                    print_status "ERROR" "❌ Password cannot be empty"
+                    new=""
+                    print_status "ERROR" "Password must contain at least 12 characters."
                 fi ;;
             4)
                 read -rp "$(print_status "INPUT" "🔌 New SSH port: ")" new
                 if validate_input "port" "$new"; then
-                    if [[ "$new" != "$SSH_PORT" ]] && ssh_port_taken "$new" "$vm_name"; then
+                    new=$((10#$new))
+                    if [[ "$new" != "$SSH_PORT" ]] && { ssh_port_taken "$new" "$vm_name" || [[ ",$PORT_FORWARDS," == *",$new:"* ]]; }; then
                         print_status "ERROR" "🚫 Port $new is already in use (listener or another VM)"
                     else
                         SSH_PORT="$new"; save_vm_config
                     fi
                 fi ;;
             5)
+                [[ "$GHCS_MODE" != "true" ]] || { print_status "WARN" "RAM is fixed by GHCS defaults."; continue; }
                 read -rp "$(print_status "INPUT" "🧠 New memory (MB): ")" new
                 if validate_input "number" "$new"; then MEMORY="$new"; save_vm_config; fi ;;
             6)
+                [[ "$GHCS_MODE" != "true" ]] || { print_status "WARN" "CPU count is fixed by GHCS defaults."; continue; }
                 read -rp "$(print_status "INPUT" "⚡ New CPU count: ")" new
-                if validate_input "number" "$new"; then CPUS="$new"; save_vm_config; fi ;;
+                if validate_input "cpus" "$new"; then CPUS="$new"; save_vm_config; fi ;;
             7)
                 if [[ "$GUI_MODE" == "true" ]]; then GUI_MODE=false; else GUI_MODE=true; fi
                 save_vm_config ;;
             8)
                 read -rp "$(print_status "INPUT" "🌐 Port forwards (e.g. 8080:80,8443:443 — empty to clear): ")" new
-                PORT_FORWARDS="$new"; save_vm_config ;;
+                new=${new//[[:space:]]/}
+                if validate_port_forwards "$new"; then
+                    if port_forwards_taken "$new" "$vm_name"; then
+                        print_status "ERROR" "A forwarded host port conflicts with the SSH port, another VM, or a listening service."
+                    else
+                        PORT_FORWARDS="$new"; save_vm_config
+                    fi
+                else
+                    print_status "ERROR" "Invalid port-forward mapping."
+                fi ;;
             0) break ;;
             *) print_status "ERROR" "❌ Invalid choice" ;;
         esac
@@ -1189,6 +1718,8 @@ edit_vm_config() {
 # ── resize disk ───────────────────────────────────────────────────────────────
 resize_vm_disk() {
     local vm_name=$1
+    local new target_size current_size
+    [[ "$GHCS_MODE" != "true" ]] || { print_status "ERROR" "Disk size is fixed on GHCS."; return 1; }
     load_vm_config "$vm_name" || return 1
 
     if is_vm_running "$vm_name"; then
@@ -1197,12 +1728,21 @@ resize_vm_disk() {
     fi
 
     print_status "INFO" "💾 Current disk size: $DISK_SIZE"
-    local new
     while true; do
         read -rp "$(print_status "INPUT" "📈 New disk size (e.g. 40G): ")" new
         validate_input "size" "$new" && break
     done
 
+    target_size=$(disk_size_to_bytes "$new") || return 1
+    current_size=$(image_virtual_size_bytes "$IMG_FILE") || current_size=""
+    if ! [[ "$current_size" =~ ^[0-9]+$ ]]; then
+        print_status "ERROR" "Cannot read the image virtual size; refusing to resize it."
+        return 1
+    fi
+    if (( target_size < current_size )); then
+        print_status "ERROR" "Requested size $new is smaller than the current disk; shrinking is not supported."
+        return 1
+    fi
     if qemu-img resize -f raw "$IMG_FILE" "$new"; then
         DISK_SIZE="$new"
         save_vm_config
@@ -1240,7 +1780,7 @@ show_vm_performance() {
     print_status "INFO" "📈 Performance: $vm_name"
     if is_vm_running "$vm_name"; then
         local pid
-        pid=$(pgrep -f "$(vm_pattern "$vm_name")" | head -1)
+        pid=$(vm_qemu_pids "$vm_name" | head -1)
         echo "🔹 QEMU process:"
         ps -p "$pid" -o pid,%cpu,%mem,rss,etime
         echo
@@ -1288,7 +1828,7 @@ main_menu() {
             echo "  4) 📊 Show VM info"
             echo "  5) ✏️  Edit VM configuration"
             echo "  6) 🗑️  Delete a VM"
-            echo "  7) 💾 Resize VM disk"
+            if [[ "$GHCS_MODE" != "true" ]]; then echo "  7) 💾 Resize VM disk"; fi
             echo "  8) 📈 Show VM performance"
         fi
         echo "  0) 👋 Exit"
@@ -1304,7 +1844,7 @@ main_menu() {
             4) if (( ${#vms[@]} > 0 )) && select_vm; then show_vm_info "$SELECTED_VM" || true; fi ;;
             5) if (( ${#vms[@]} > 0 )) && select_vm; then edit_vm_config "$SELECTED_VM" || true; pause; fi ;;
             6) if (( ${#vms[@]} > 0 )) && select_vm; then delete_vm "$SELECTED_VM" || true; pause; fi ;;
-            7) if (( ${#vms[@]} > 0 )) && select_vm; then resize_vm_disk "$SELECTED_VM" || true; pause; fi ;;
+            7) if [[ "$GHCS_MODE" != "true" ]] && (( ${#vms[@]} > 0 )) && select_vm; then resize_vm_disk "$SELECTED_VM" || true; pause; fi ;;
             8) if (( ${#vms[@]} > 0 )) && select_vm; then show_vm_performance "$SELECTED_VM" || true; pause; fi ;;
             0) print_status "INFO" "👋 Goodbye!"; exit 0 ;;
             *) print_status "ERROR" "❌ Invalid option"; sleep 1 ;;
@@ -1314,19 +1854,15 @@ main_menu() {
 
 # ── main ──────────────────────────────────────────────────────────────────────
 main() {
-    check_dependencies
-    if ! mkdir -p "$VM_DIR" 2>/dev/null || [[ ! -w "$VM_DIR" ]]; then
-        if [[ -z "$VM_DIR_FROM_ENV" && -n "${HOME:-}" ]]; then
-            print_status "WARN" "⚠️  Cannot write to $VM_DIR — using $HOME/minhneko-vms instead"
-            VM_DIR="$HOME/minhneko-vms"
-            mkdir -p "$VM_DIR" 2>/dev/null || true
-        fi
-        if [[ ! -w "$VM_DIR" ]]; then
-            print_status "ERROR" "Cannot write to $VM_DIR — run with sudo or set VM_DIR=/path/you/own"
-            exit 1
-        fi
-        sleep 1
+    if ! valid_ipv4_address "$BIND_ADDR"; then
+        print_status "ERROR" "BIND_ADDR must be a valid IPv4 address; use 127.0.0.1 or 0.0.0.0."
+        exit 1
     fi
+    if ! initialize_storage; then
+        print_status "ERROR" "Cannot initialize VM storage at ${VM_DIR:-/mnt}."
+        exit 1
+    fi
+    check_dependencies
     main_menu
 }
 
