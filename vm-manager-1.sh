@@ -242,7 +242,13 @@ pause() {
 # ── dependency check ──────────────────────────────────────────────────────────
 check_dependencies() {
     local deps=("qemu-system-x86_64" "wget" "qemu-img" "openssl" "ps" "base64" "sha256sum" "sha512sum" "lsblk" "mountpoint" "findmnt")
-    if kvm_available; then deps+=("cpulimit"); fi
+    if kvm_device_ready; then
+        if ! command -v python3 >/dev/null 2>&1; then
+            deps+=("python3" "cpulimit")
+        elif kvm_available; then
+            deps+=("cpulimit")
+        fi
+    fi
     local missing=() dep t
     for dep in "${deps[@]}"; do
         command -v "$dep" &>/dev/null || missing+=("$dep")
@@ -271,6 +277,7 @@ check_dependencies() {
                 base64|sha256sum|sha512sum)  n="pkgs.coreutils" ;;
                 lsblk|mountpoint|findmnt)    n="pkgs.util-linux" ;;
                 cpulimit)                    n="pkgs.cpulimit" ;;
+                python3)                     n="pkgs.python3" ;;
                 cloud-localds)               n="pkgs.cloud-utils pkgs.cdrkit" ;;
                 ps)                           n="pkgs.procps" ;;
                 *)                           n="pkgs.$dep" ;;
@@ -290,6 +297,7 @@ check_dependencies() {
             base64|sha256sum|sha512sum) pkg="coreutils" ;;
             lsblk|mountpoint|findmnt) pkg="util-linux" ;;
             cpulimit)            pkg="cpulimit" ;;
+            python3)             pkg="python3" ;;
             qemu-img)           pkg="qemu-utils" ;;
             cloud-localds)      pkg="cloud-image-utils" ;;
             ps)                 pkg="procps" ;;
@@ -328,10 +336,37 @@ check_dependencies() {
 }
 
 # ── KVM probe ─────────────────────────────────────────────────────────────────
-kvm_available() {
+kvm_device_ready() {
     grep -qE '(vmx|svm)' /proc/cpuinfo 2>/dev/null \
         && [[ -c /dev/kvm ]] \
         && [[ -r /dev/kvm && -w /dev/kvm ]]
+}
+
+kvm_available() {
+    kvm_device_ready || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - >/dev/null 2>&1 <<'PY'
+import fcntl
+import os
+import sys
+
+KVM_GET_API_VERSION = 0xAE00
+KVM_CREATE_VM = 0xAE01
+KVM_CREATE_VCPU = 0xAE41
+fd = vm_fd = vcpu_fd = None
+try:
+    fd = os.open('/dev/kvm', os.O_RDWR | getattr(os, 'O_CLOEXEC', 0))
+    if fcntl.ioctl(fd, KVM_GET_API_VERSION, 0) != 12:
+        sys.exit(1)
+    vm_fd = fcntl.ioctl(fd, KVM_CREATE_VM, 0)
+    vcpu_fd = fcntl.ioctl(vm_fd, KVM_CREATE_VCPU, 0)
+except (OSError, ValueError):
+    sys.exit(1)
+finally:
+    for resource_fd in (vcpu_fd, vm_fd, fd):
+        if resource_fd is not None:
+            os.close(resource_fd)
+PY
 }
 
 qemu_supports_virgl_gpu() {
