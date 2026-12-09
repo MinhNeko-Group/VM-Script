@@ -1078,7 +1078,7 @@ build_seed_image() {
 
 create_seed_iso() {
     local tmpd ud md seed_tmp password_hash password_input=${PASSWORD:-}
-    (( ${#password_input} >= 12 )) || { print_status "ERROR" "Password must contain at least 12 characters."; return 1; }
+    [[ -n "$password_input" ]] || { print_status "ERROR" "Password cannot be empty."; return 1; }
     tmpd=$(mktemp -d "$VM_DIR/.seed.XXXXXX") || return 1
     chmod 700 -- "$tmpd"
     ud="$tmpd/user-data"
@@ -1103,6 +1103,12 @@ users:
     shell: /bin/bash
     lock_passwd: false
     passwd: '$password_hash'
+chpasswd:
+  expire: false
+  users:
+    - name: $USERNAME
+      password: '$password_hash'
+      type: hash
 EOF
 
     cat > "$md" <<EOF
@@ -1126,13 +1132,13 @@ EOF
 }
 
 prompt_vm_password() {
-    local prompt=${1:-"VM password (minimum 12 characters): "}
+    local prompt=${1:-"VM password (cannot be empty): "}
     while true; do
         read -rsp "$prompt" PASSWORD
         echo
-        if (( ${#PASSWORD} >= 12 )); then return 0; fi
+        if [[ -n "$PASSWORD" ]]; then return 0; fi
         PASSWORD=""
-        print_status "ERROR" "Password must contain at least 12 characters."
+        print_status "ERROR" "Password cannot be empty."
     done
 }
 
@@ -1190,8 +1196,8 @@ create_new_vm() {
         validate_input "username" "$USERNAME" && break
     done
 
-    # Require a non-default password; it is used only to create the cloud-init seed and is never saved.
-    prompt_vm_password "$(print_status "INPUT" "🔑 Enter password (minimum 12 characters): ")"
+    # The non-empty password is used only for the cloud-init seed and is never saved.
+    prompt_vm_password "$(print_status "INPUT" "🔑 Enter password (cannot be empty): ")"
 
     if [[ "$GHCS_MODE" == "true" ]]; then
         DISK_SIZE="20G"
@@ -1687,7 +1693,7 @@ edit_vm_config() {
                 if $running; then print_status "ERROR" "❌ Stop the VM first (its cloud-init seed is in use)"; continue; fi
                 read -rp "$(print_status "INPUT" "🏠 New hostname: ")" new
                 if validate_input "hostname" "$new"; then
-                    prompt_vm_password "Password for the regenerated cloud-init seed (minimum 12 characters): "
+                    prompt_vm_password "Password for the regenerated cloud-init seed (cannot be empty): "
                     HOSTNAME="$new"
                     if create_seed_iso; then save_vm_config; else PASSWORD=""; fi
                 fi ;;
@@ -1695,20 +1701,20 @@ edit_vm_config() {
                 if $running; then print_status "ERROR" "❌ Stop the VM first (its cloud-init seed is in use)"; continue; fi
                 read -rp "$(print_status "INPUT" "👤 New username: ")" new
                 if validate_input "username" "$new"; then
-                    prompt_vm_password "Password for the regenerated cloud-init seed (minimum 12 characters): "
+                    prompt_vm_password "Password for the regenerated cloud-init seed (cannot be empty): "
                     USERNAME="$new"
                     if create_seed_iso; then save_vm_config; else PASSWORD=""; fi
                 fi ;;
             3)
                 if $running; then print_status "ERROR" "❌ Stop the VM first (its cloud-init seed is in use)"; continue; fi
-                read -rsp "$(print_status "INPUT" "🔑 New password (minimum 12 characters): ")" new; echo
-                if (( ${#new} >= 12 )); then
+                read -rsp "$(print_status "INPUT" "🔑 New password (cannot be empty): ")" new; echo
+                if [[ -n "$new" ]]; then
                     PASSWORD="$new"
                     new=""
                     if create_seed_iso; then save_vm_config; else PASSWORD=""; fi
                 else
                     new=""
-                    print_status "ERROR" "Password must contain at least 12 characters."
+                    print_status "ERROR" "Password cannot be empty."
                 fi ;;
             4)
                 read -rp "$(print_status "INPUT" "🔌 New SSH port: ")" new
