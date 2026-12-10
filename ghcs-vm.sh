@@ -18,13 +18,73 @@ GHCS_VM_DIR=/mnt/minhneko-vms
 
 require_mount_tools() {
     local missing=() tool
-    for tool in lsblk mountpoint findmnt; do
+    for tool in lsblk mountpoint findmnt nproc; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
     if (( ${#missing[@]} > 0 )); then
-        print_status "ERROR" "Missing storage tools: ${missing[*]} (install util-linux)."
+        print_status "ERROR" "Missing required host/storage tools: ${missing[*]}"
         return 1
     fi
+}
+
+ghcs_has_large_disk() {
+    lsblk -b -n -r -p -o SIZE,TYPE 2>/dev/null |
+        awk '$1 ~ /^[0-9]+$/ && $1 > 500000000000 && ($2 == "disk" || $2 == "part") { found=1 } END { exit !found }'
+}
+
+ghcs_memory_capacity_bytes() {
+    local total_kb capacity_bytes file limit
+    total_kb=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)
+    [[ "$total_kb" =~ ^[0-9]+$ ]] || return 1
+    capacity_bytes=$((total_kb * 1024))
+    for file in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+        [[ -r "$file" ]] || continue
+        limit=$(cat -- "$file" 2>/dev/null || true)
+        if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit > 0 && limit < capacity_bytes )); then
+            capacity_bytes=$limit
+        fi
+    done
+    printf '%s\n' "$capacity_bytes"
+}
+
+ghcs_kvm_is_usable() {
+    [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || return 1
+    kvm_device_ready && kvm_available
+}
+
+check_ghcs_host() {
+    local kernel memory_bytes cpu_count
+    local -a failures=()
+
+    if ! ghcs_kvm_is_usable; then
+        failures+=("/dev/kvm or hardware KVM is unavailable or not usable")
+    fi
+
+    kernel=$(uname -r 2>/dev/null || true)
+    if [[ "${kernel,,}" != *azure* ]]; then
+        failures+=("kernel release does not contain 'azure' (found: ${kernel:-unknown})")
+    fi
+
+    if ! ghcs_has_large_disk; then
+        failures+=("no disk or partition larger than 500 GB was found")
+    fi
+
+    memory_bytes=$(ghcs_memory_capacity_bytes 2>/dev/null || true)
+    if [[ ! "$memory_bytes" =~ ^[0-9]+$ ]] || (( memory_bytes < 16000000000 )); then
+        failures+=("available memory capacity is below 16 GB")
+    fi
+
+    cpu_count=$(nproc 2>/dev/null || true)
+    if [[ ! "$cpu_count" =~ ^[0-9]+$ ]] || (( cpu_count < 4 )); then
+        failures+=("fewer than 4 CPU cores are available")
+    fi
+
+    if (( ${#failures[@]} > 0 )); then
+        print_status "ERROR" "This host did not pass the GHCS environment checks:"
+        printf '  - %s\n' "${failures[@]}"
+        return 1
+    fi
+    print_status "SUCCESS" "GHCS checks passed: usable KVM, Azure kernel, >500 GB disk, at least 16 GB RAM and 4 CPU cores."
 }
 
 mount_data_volume() {
@@ -296,6 +356,7 @@ ghcs_main() {
         return 1
     }
     require_mount_tools || return 1
+    check_ghcs_host || return 1
     mount_data_volume || return 1
     prepare_data_directory || return 1
     check_dependencies
