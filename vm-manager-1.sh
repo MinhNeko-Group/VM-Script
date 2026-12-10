@@ -422,6 +422,18 @@ validate_input() {
     return 0
 }
 
+# Convert a one-decimal core-equivalent value (e.g. 1.6) to cpulimit percent (160).
+cpu_cores_to_percent() {
+    local value=$1 max_cpus=$2 whole fraction percent max_percent
+    [[ "$value" =~ ^([0-9]{1,3})(\.([0-9]))?$ ]] || return 1
+    whole=${BASH_REMATCH[1]}
+    fraction=${BASH_REMATCH[3]:-0}
+    percent=$((10#$whole * 100 + 10#$fraction * 10))
+    max_percent=$((10#$max_cpus * 100))
+    (( percent >= 10 && percent <= max_percent )) || return 1
+    printf '%s\n' "$percent"
+}
+
 disk_size_to_bytes() {
     local size=$1 amount unit
     if [[ "$size" =~ ^([0-9]{1,18})[Bb]$ ]]; then
@@ -548,7 +560,7 @@ check_image_lock() {
 config_key_allowed() {
     case "$1" in
         # Accept obsolete fields only so old config files remain readable.
-        VM_NAME|OS_TYPE|CODENAME|IMG_URL|HOSTNAME|USERNAME|DISK_SIZE|MEMORY|CPUS|SSH_PORT|GUI_MODE|PORT_FORWARDS|IMG_FILE|SEED_FILE|CREATED|ACCEL|CPU_MODEL|FIRMWARE|UEFI_VARS_FILE)
+        VM_NAME|OS_TYPE|CODENAME|IMG_URL|HOSTNAME|USERNAME|DISK_SIZE|MEMORY|CPUS|CPU_LIMIT_PERCENT|SSH_PORT|GUI_MODE|PORT_FORWARDS|IMG_FILE|SEED_FILE|CREATED|ACCEL|CPU_MODEL|FIRMWARE|UEFI_VARS_FILE)
             return 0 ;;
         *) return 1 ;;
     esac
@@ -620,7 +632,7 @@ load_vm_config() {
     fi
 
     unset VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME PASSWORD \
-          DISK_SIZE MEMORY CPUS SSH_PORT \
+          DISK_SIZE MEMORY CPUS CPU_LIMIT_PERCENT SSH_PORT \
           IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -z "$line" ]] && continue
@@ -659,6 +671,14 @@ load_vm_config() {
     validate_input "size" "${DISK_SIZE:-}" || return 1
     validate_input "number" "${MEMORY:-}" || return 1
     validate_input "cpus" "${CPUS:-}" || return 1
+    local max_cpu_limit=$((10#$CPUS * 100))
+    CPU_LIMIT_PERCENT=${CPU_LIMIT_PERCENT:-$max_cpu_limit}
+    if ! [[ "$CPU_LIMIT_PERCENT" =~ ^[0-9]{1,5}$ ]] \
+       || (( 10#$CPU_LIMIT_PERCENT < 10 || 10#$CPU_LIMIT_PERCENT > max_cpu_limit || 10#$CPU_LIMIT_PERCENT % 10 != 0 )); then
+        print_status "ERROR" "CPU limit in VM config must be 10-${max_cpu_limit}% in 10% increments."
+        return 1
+    fi
+    CPU_LIMIT_PERCENT=$((10#$CPU_LIMIT_PERCENT))
     validate_input "port" "${SSH_PORT:-}" || return 1
     SSH_PORT=$((10#$SSH_PORT))
     [[ -z "$ACCEL" || "$ACCEL" == kvm || "$ACCEL" == tcg ]] || { print_status "ERROR" "Invalid accelerator in VM config."; return 1; }
@@ -676,7 +696,8 @@ load_vm_config() {
 
 save_vm_config() {
     local f="$VM_DIR/$VM_NAME.conf" tmp k encoded
-    local -a keys=(VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME DISK_SIZE MEMORY CPUS SSH_PORT IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE)
+    CPU_LIMIT_PERCENT="${CPU_LIMIT_PERCENT:-$((10#$CPUS * 100))}"
+    local -a keys=(VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME DISK_SIZE MEMORY CPUS CPU_LIMIT_PERCENT SSH_PORT IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE)
     mkdir -p -- "$VM_DIR" || { print_status "ERROR" "Cannot create VM config directory: $VM_DIR"; return 1; }
     tmp=$(mktemp "$VM_DIR/.$VM_NAME.conf.XXXXXX") || { print_status "ERROR" "Cannot create temporary VM config file."; return 1; }
     if ! chmod 600 -- "$tmp" || ! printf 'FORMAT=base64-v1\n' > "$tmp"; then
@@ -1060,7 +1081,7 @@ create_new_vm() {
         i=$((i + 1))
     done < <(printf '%s\n' "${!OS_OPTIONS[@]}" | sort)
 
-    local choice artifact
+    local choice artifact CPU_LIMIT_INPUT cpu_limit_default
     local -a existing_artifacts=()
     while true; do
         read -rp "$(print_status "INPUT" "🎯 Enter your choice (1-${#OS_OPTIONS[@]}): ")" choice
@@ -1122,9 +1143,16 @@ create_new_vm() {
         validate_input "number" "$MEMORY" && break
     done
     while true; do
-        read -rp "$(print_status "INPUT" "⚡ Number of CPUs (default: 2): ")" CPUS
+        read -rp "$(print_status "INPUT" "⚡ Number of vCPUs (integer, default: 2): ")" CPUS
         CPUS="${CPUS:-2}"
         validate_input "cpus" "$CPUS" && break
+    done
+    cpu_limit_default="$((10#$CPUS)).0"
+    while true; do
+        read -rp "$(print_status "INPUT" "⚡ CPU usage cap in core-equivalents, e.g. 1.6 = 160% (default: ${cpu_limit_default}; KVM only): ")" CPU_LIMIT_INPUT
+        CPU_LIMIT_INPUT="${CPU_LIMIT_INPUT:-$CPUS}"
+        if CPU_LIMIT_PERCENT=$(cpu_cores_to_percent "$CPU_LIMIT_INPUT" "$CPUS"); then break; fi
+        print_status "ERROR" "Enter a value from 0.1 to ${cpu_limit_default} with at most one decimal place."
     done
 
     # SSH port
@@ -1593,8 +1621,14 @@ start_vm() {
     fi
 
     # announce
+    local cpu_cap_display
+    if [[ "$accel" == "kvm" ]]; then
+        cpu_cap_display="${CPULIMIT_PERCENT:-$CPU_LIMIT_PERCENT}%"
+    else
+        cpu_cap_display="not applied by TCG (saved setting ${CPU_LIMIT_PERCENT}%)"
+    fi
     echo
-    echo "📊 VM: $vm_name | accel: $accel | cpu: $cpu_model | RAM: ${MEMORY}MB | CPUs: $CPUS | disk: raw+virtio"
+    echo "📊 VM: $vm_name | accel: $accel | cpu: $cpu_model | RAM: ${MEMORY}MB | vCPUs: $CPUS | CPU cap: ${cpu_cap_display} | disk: raw+virtio"
     print_status "INFO" "🔌 SSH: ssh -p ${SSH_PORT} ${USERNAME}@localhost"
     print_status "INFO" "🖥️  VNC will listen on 127.0.0.1::$vnc_port; view its password with menu option 9."
     echo
@@ -1608,7 +1642,7 @@ start_vm() {
     local use_cpulimit=false cpu_limit=0
     if [[ "$accel" == "kvm" ]]; then
         use_cpulimit=true
-        cpu_limit=${CPULIMIT_PERCENT:-$((CPUS * 100))}
+        cpu_limit=${CPULIMIT_PERCENT:-$CPU_LIMIT_PERCENT}
         if ! [[ "$cpu_limit" =~ ^[0-9]{1,6}$ ]] || (( 10#$cpu_limit < 1 || 10#$cpu_limit > 100000 )); then
             print_status "ERROR" "CPULIMIT_PERCENT must be an integer from 1 to 100000."
             return 1
@@ -1712,7 +1746,8 @@ edit_vm_config() {
         echo "  3) Password"
         echo "  4) SSH port        ($SSH_PORT)"
         echo "  5) Memory (MB)     ($MEMORY)"
-        echo "  6) CPUs            ($CPUS)"
+        echo "  6) vCPUs           ($CPUS, integer)"
+        echo "  7) CPU usage cap   (${CPU_LIMIT_PERCENT}%, KVM only)"
         echo "  0) Back"
         read -rp "$(print_status "INPUT" "🎯 Choose: ")" choice
 
@@ -1759,7 +1794,24 @@ edit_vm_config() {
                 if validate_input "number" "$new"; then MEMORY="$new"; save_vm_config; fi ;;
             6)
                 read -rp "$(print_status "INPUT" "⚡ New CPU count: ")" new
-                if validate_input "cpus" "$new"; then CPUS="$new"; save_vm_config; fi ;;
+                if validate_input "cpus" "$new"; then
+                    CPUS="$new"
+                    local max_cpu_limit=$((10#$CPUS * 100))
+                    if (( CPU_LIMIT_PERCENT > max_cpu_limit )); then
+                        CPU_LIMIT_PERCENT=$max_cpu_limit
+                        print_status "WARN" "CPU cap was reduced to ${CPU_LIMIT_PERCENT}% to fit the new vCPU count."
+                    fi
+                    save_vm_config
+                fi ;;
+            7)
+                local cap_input
+                read -rp "$(print_status "INPUT" "⚡ New CPU cap in core-equivalents (e.g. 1.6 = 160%, max ${CPUS}.0): ")" cap_input
+                if new_cap=$(cpu_cores_to_percent "$cap_input" "$CPUS"); then
+                    CPU_LIMIT_PERCENT=$new_cap
+                    save_vm_config
+                else
+                    print_status "ERROR" "Enter a value from 0.1 to ${CPUS}.0 with at most one decimal place."
+                fi ;;
             0) break ;;
             *) print_status "ERROR" "❌ Invalid choice" ;;
         esac

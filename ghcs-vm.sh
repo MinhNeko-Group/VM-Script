@@ -480,6 +480,7 @@ create_ghcs_vm() {
     DISK_SIZE=$GHCS_VM_DISK_SIZE
     MEMORY=$GHCS_VM_MEMORY_MB
     CPUS=$GHCS_VM_CPUS
+    CPU_LIMIT_PERCENT=$((GHCS_VM_CPUS * 100))
     choose_ssh_port || return 1
     ACCEL=kvm
     CPU_MODEL=host
@@ -540,6 +541,11 @@ prepare_existing_vm() {
     fi
     MEMORY=$GHCS_VM_MEMORY_MB
     CPUS=$GHCS_VM_CPUS
+    local max_cpu_limit=$((GHCS_VM_CPUS * 100))
+    if (( CPU_LIMIT_PERCENT > max_cpu_limit )); then
+        CPU_LIMIT_PERCENT=$max_cpu_limit
+        print_status "WARN" "CPU cap was reduced to ${CPU_LIMIT_PERCENT}% to fit the fixed GHCS vCPU count."
+    fi
     if [[ "$FIRMWARE" != "uefi" ]]; then
         print_status "WARN" "This existing VM uses its saved $FIRMWARE firmware. New VMs created by this script always use UEFI."
     fi
