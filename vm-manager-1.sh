@@ -15,10 +15,6 @@ umask 077
 # SSH forwards bind to localhost by default; use BIND_ADDR=0.0.0.0 only when public access is intentional.
 BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
 VM_DIR="${VM_DIR:-}"
-GHCS_MODE=false
-GHCS_CPUS=4
-GHCS_MEMORY_MB=14336
-GHCS_DISK_SIZE=400G
 
 # ── OS catalogue ──────────────────────────────────────────────────────────────
 declare -A OS_OPTIONS=(
@@ -92,53 +88,33 @@ validate_port_forwards() {
     done
 }
 
-is_github_codespaces() {
-    local script_dir forwarding_domain
-    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
-    forwarding_domain=${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-}
-    [[ "${CODESPACES:-}" == "true" ]] || return 1
-    [[ "${CODESPACE_NAME:-}" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || return 1
-    [[ "$forwarding_domain" =~ ^[A-Za-z0-9.-]+\.github\.dev$ ]] || return 1
-    [[ "${GITHUB_REPOSITORY:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
-    [[ -d /workspaces && "$script_dir" == /workspaces/* ]]
-}
-
 prepare_vm_directory() {
     local owner mode account_home resolved_dir
-    [[ ! -L "$VM_DIR" ]] || { print_status "ERROR" "VM_DIR không được là symlink."; return 1; }
+    [[ ! -L "$VM_DIR" ]] || { print_status "ERROR" "VM_DIR must not be a symlink."; return 1; }
     account_home=$(getent passwd "$EUID" 2>/dev/null | cut -d: -f6 || true)
-    if [[ "$GHCS_MODE" != "true" ]]; then
-        [[ -n "$account_home" ]] || account_home=/root
-        account_home=$(realpath -m -- "$account_home") || return 1
-        resolved_dir=$(realpath -m -- "$VM_DIR") || return 1
-        if [[ "$resolved_dir" != "$account_home"/* ]]; then
-            print_status "ERROR" "VM_DIR ngoài GHCS phải nằm trong thư mục con riêng của home hiện tại ($account_home)."
-            return 1
-        fi
-        VM_DIR=$resolved_dir
-    else
-        [[ "$VM_DIR" == "/mnt/minhneko-vms" ]] || { print_status "ERROR" "GHCS VM storage must remain under /mnt/minhneko-vms."; return 1; }
+    [[ -n "$account_home" ]] || account_home=/root
+    account_home=$(realpath -m -- "$account_home") || return 1
+    resolved_dir=$(realpath -m -- "$VM_DIR") || return 1
+    if [[ "$resolved_dir" != "$account_home"/* ]]; then
+        print_status "ERROR" "VM_DIR must be inside a dedicated subdirectory of the current user's home ($account_home)."
+        return 1
     fi
+    VM_DIR=$resolved_dir
     case "$VM_DIR" in
         /|/root|/home|/mnt|/workspaces|/etc|/usr|/var|/opt|/tmp|/dev|/proc|/sys)
-            print_status "ERROR" "VM_DIR phải là thư mục VM chuyên dụng, không phải thư mục hệ thống hoặc mount root."
+            print_status "ERROR" "VM_DIR must be a dedicated VM directory, not a system or mount-root directory."
             return 1 ;;
     esac
-    if [[ -n "$account_home" && "$VM_DIR" == "$account_home" ]] || [[ -n "${HOME:-}" && "$VM_DIR" == "$HOME" ]]; then
-        print_status "ERROR" "VM_DIR không được trỏ trực tiếp tới thư mục home; hãy dùng thư mục con riêng cho VM."
+    if [[ "$VM_DIR" == "$account_home" || ( -n "${HOME:-}" && "$VM_DIR" == "$HOME" ) ]]; then
+        print_status "ERROR" "VM_DIR must be a dedicated subdirectory, not the home directory itself."
         return 1
     fi
     if [[ -e "$VM_DIR" ]]; then
-        [[ -d "$VM_DIR" ]] || { print_status "ERROR" "VM_DIR already exists and is not a directory."; return 1; }
+        [[ -d "$VM_DIR" ]] || { print_status "ERROR" "VM_DIR exists and is not a directory."; return 1; }
         owner=$(stat -c '%u' -- "$VM_DIR") || return 1
         [[ "$owner" == "$EUID" ]] || { print_status "ERROR" "VM_DIR must be owned by the current user."; return 1; }
         mode=$(stat -c '%a' -- "$VM_DIR") || return 1
-        (( (8#$mode & 077) == 0 )) || { print_status "ERROR" "VM_DIR is accessible to other users; restrict its permissions to 700 first."; return 1; }
-    elif [[ "$GHCS_MODE" == "true" && "$EUID" != "0" ]]; then
-        command -v sudo >/dev/null 2>&1 || { print_status "ERROR" "Cần sudo để tạo VM storage trên volume GHCS."; return 1; }
-        sudo mkdir -p -- "$VM_DIR" || return 1
-        sudo chown -- "$(id -u):$(id -g)" "$VM_DIR" || return 1
-        sudo chmod 700 -- "$VM_DIR" || return 1
+        (( (8#$mode & 077) == 0 )) || { print_status "ERROR" "VM_DIR is accessible to other users; restrict permissions to 700."; return 1; }
     else
         mkdir -p -- "$VM_DIR" || return 1
         chmod 700 -- "$VM_DIR" || return 1
@@ -146,93 +122,20 @@ prepare_vm_directory() {
     [[ -d "$VM_DIR" && -w "$VM_DIR" ]]
 }
 
-mount_github_codespaces_volume() {
-    local threshold=500000000000 source mounted_size mounted_type mounted_fstype candidate
-    local -a candidates=()
-    echo "Kiểm tra phân vùng đã được mount vào /mnt..."
-    if mountpoint -q /mnt; then
-        source=$(findmnt -n -o SOURCE --target /mnt 2>/dev/null || true)
-        source=${source%%\[*}
-        source=$(readlink -f -- "$source" 2>/dev/null || printf '%s' "$source")
-        mounted_size=$(lsblk -b -n -d -o SIZE -- "$source" 2>/dev/null | sed -n '1p' || true)
-        mounted_type=$(lsblk -n -o TYPE -- "$source" 2>/dev/null | sed -n '1p' || true)
-        mounted_fstype=$(findmnt -n -o FSTYPE --target /mnt 2>/dev/null || true)
-        if [[ "$source" == /dev/* && "$mounted_type" == "part" && "$mounted_fstype" =~ ^(ext2|ext3|ext4|xfs|btrfs)$ \
-           && "$mounted_size" =~ ^[0-9]+$ ]] && (( mounted_size > threshold )); then
-            echo "Phân vùng lớn hơn 500GB đã được mount vào /mnt. Tiếp tục..."
-        else
-            print_status "ERROR" "/mnt đã được mount nhưng không thể xác minh đó là volume lớn hơn 500GB; dừng để tránh ghi nhầm ổ."
-            return 1
-        fi
-    else
-        echo "Phân vùng chưa được mount. Đang tìm phân vùng lớn hơn 500GB..."
-        while IFS= read -r candidate; do
-            [[ -n "$candidate" ]] && candidates+=("$candidate")
-        done < <(
-            lsblk -b -n -r -p -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT 2>/dev/null |
-                awk '$2 > 500000000000 && $3 == "part" && $4 ~ /^(ext2|ext3|ext4|xfs|btrfs)$/ && $5 == "" { print $1 }'
-        )
-        if (( ${#candidates[@]} == 0 )); then
-            print_status "ERROR" "Không tìm thấy phân vùng filesystem hợp lệ, chưa mount, lớn hơn 500GB."
-            return 1
-        fi
-        if (( ${#candidates[@]} != 1 )); then
-            print_status "ERROR" "Tìm thấy nhiều phân vùng phù hợp; hãy mount volume GHCS vào /mnt thủ công để tránh chọn nhầm."
-            printf '  %s\n' "${candidates[@]}"
-            return 1
-        fi
-        candidate=${candidates[0]}
-        [[ ! -L /mnt && ( ! -e /mnt || -d /mnt ) ]] || { print_status "ERROR" "/mnt must be a real directory, not a symlink or file."; return 1; }
-        if [[ -n "$(find /mnt -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
-            print_status "ERROR" "/mnt không rỗng và chưa mount; dừng để không che khuất dữ liệu hiện có."
-            return 1
-        fi
-        echo "Đã tìm thấy phân vùng: $candidate"
-        mkdir -p /mnt
-        if (( EUID == 0 )); then
-            if ! mount -o nodev,nosuid,noexec -- "$candidate" /mnt; then
-                print_status "ERROR" "Mount thất bại; volume không được gắn vào /mnt."
-                return 1
-            fi
-        elif command -v sudo >/dev/null 2>&1; then
-            if ! sudo mount -o nodev,nosuid,noexec -- "$candidate" /mnt; then
-                print_status "ERROR" "Mount thất bại; volume không được gắn vào /mnt."
-                return 1
-            fi
-        else
-            print_status "ERROR" "Cần sudo để mount phân vùng GHCS vào /mnt."
-            return 1
-        fi
-        if ! mountpoint -q /mnt; then
-            print_status "ERROR" "Mount thất bại; /mnt chưa phải mountpoint."
-            return 1
-        fi
-        echo "Phân vùng $candidate đã được mount vào /mnt."
-    fi
-
-    VM_DIR="/mnt/minhneko-vms"
-}
-
 initialize_storage() {
-    if is_github_codespaces; then
-        GHCS_MODE=true
-        mount_github_codespaces_volume || return 1
-    else
-        GHCS_MODE=false
-        if [[ -z "$VM_DIR" ]]; then
-            local home
-            if (( EUID == 0 )); then
-                home="/root"
-            else
-                home=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)
-                [[ "$home" == /home/* ]] || home="/root"
-            fi
-            VM_DIR="$home/minhneko-vms"
+    if [[ -z "$VM_DIR" ]]; then
+        local home
+        if (( EUID == 0 )); then
+            home=/root
+        else
+            home=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)
+            [[ "$home" == /home/* ]] || home=/root
         fi
-        [[ "$VM_DIR" == /* ]] || VM_DIR="$PWD/$VM_DIR"
+        VM_DIR="$home/minhneko-vms"
     fi
+    [[ "$VM_DIR" == /* ]] || VM_DIR="$PWD/$VM_DIR"
     if [[ "$VM_DIR" == *,* || "$VM_DIR" == *'='* || "$VM_DIR" == *'\'* ]]; then
-        print_status "ERROR" "VM_DIR không được chứa dấu phẩy, dấu bằng hoặc backslash vì QEMU diễn giải các ký tự này trong đường dẫn thiết bị."
+        print_status "ERROR" "VM_DIR must not contain comma, equals sign, or backslash because QEMU interprets them in device paths."
         return 1
     fi
     prepare_vm_directory
@@ -244,7 +147,7 @@ pause() {
 
 # ── dependency check ──────────────────────────────────────────────────────────
 check_dependencies() {
-    local deps=("qemu-system-x86_64" "wget" "qemu-img" "openssl" "ps" "base64" "sha256sum" "sha512sum" "lsblk" "mountpoint" "findmnt")
+    local deps=("qemu-system-x86_64" "wget" "qemu-img" "openssl" "ps" "base64" "sha256sum" "sha512sum")
     if kvm_device_ready; then
         if ! command -v python3 >/dev/null 2>&1; then
             deps+=("python3" "cpulimit")
@@ -278,7 +181,6 @@ check_dependencies() {
             case $dep in
                 qemu-system-x86_64|qemu-img) n="pkgs.qemu" ;;
                 base64|sha256sum|sha512sum)  n="pkgs.coreutils" ;;
-                lsblk|mountpoint|findmnt)    n="pkgs.util-linux" ;;
                 cpulimit)                    n="pkgs.cpulimit" ;;
                 python3)                     n="pkgs.python3" ;;
                 cloud-localds)               n="pkgs.cloud-utils pkgs.cdrkit" ;;
@@ -298,7 +200,6 @@ check_dependencies() {
         case $dep in
             qemu-system-x86_64) pkg="qemu-system-x86" ;;
             base64|sha256sum|sha512sum) pkg="coreutils" ;;
-            lsblk|mountpoint|findmnt) pkg="util-linux" ;;
             cpulimit)            pkg="cpulimit" ;;
             python3)             pkg="python3" ;;
             qemu-img)           pkg="qemu-utils" ;;
@@ -441,18 +342,6 @@ prepare_uefi_nvram() {
 
 select_accelerator() {
     local choice
-    if [[ "$GHCS_MODE" == "true" ]]; then
-        if kvm_available; then
-            ACCEL="kvm"
-            CPU_MODEL="host"
-            print_status "INFO" "GHCS acceleration: KVM selected automatically."
-        else
-            ACCEL="tcg"
-            CPU_MODEL="max"
-            print_status "INFO" "GHCS acceleration: KVM unavailable; TCG selected automatically."
-        fi
-        return 0
-    fi
     if ! kvm_available; then
         ACCEL="tcg"
         CPU_MODEL="max"
@@ -776,12 +665,6 @@ load_vm_config() {
     PORT_FORWARDS="${PORT_FORWARDS//[[:space:]]/}"
     GUI_MODE="${GUI_MODE:-false}"
     PASSWORD=""
-
-    if [[ "$GHCS_MODE" == "true" ]]; then
-        MEMORY=$GHCS_MEMORY_MB
-        CPUS=$GHCS_CPUS
-        DISK_SIZE=$GHCS_DISK_SIZE
-    fi
 
     [[ "${VM_NAME:-}" == "$vm_name" && "${IMG_URL:-}" == https://* ]] || { print_status "ERROR" "VM config identity or image URL is invalid."; return 1; }
     validate_input "hostname" "${HOSTNAME:-}" || return 1
@@ -1233,12 +1116,6 @@ create_new_vm() {
     # The non-empty password is used only for the cloud-init seed and is never saved.
     prompt_vm_password "$(print_status "INPUT" "🔑 Enter password (cannot be empty): ")"
 
-    if [[ "$GHCS_MODE" == "true" ]]; then
-        DISK_SIZE=$GHCS_DISK_SIZE
-        MEMORY=$GHCS_MEMORY_MB
-        CPUS=$GHCS_CPUS
-        print_status "INFO" "GHCS defaults: disk $DISK_SIZE on /mnt, RAM 14 GB, $CPUS CPUs."
-    else
         while true; do
             read -rp "$(print_status "INPUT" "💾 Disk size (default: 20G): ")" DISK_SIZE
             DISK_SIZE="${DISK_SIZE:-20G}"
@@ -1254,7 +1131,6 @@ create_new_vm() {
             CPUS="${CPUS:-2}"
             validate_input "cpus" "$CPUS" && break
         done
-    fi
 
     # SSH port
     while true; do
@@ -1510,19 +1386,7 @@ start_vm() {
         tcg_threads=multi
     fi
 
-    if [[ "$GHCS_MODE" == "true" ]] && kvm_available; then
-        accel="kvm"
-        cpu_model="host"
-        disk_cache="none"
-        aio_mode="native"
-        print_status "INFO" "GHCS selected KVM automatically."
-    elif [[ "$GHCS_MODE" == "true" ]]; then
-        accel="tcg"
-        cpu_model="max"
-        disk_cache="writeback"
-        aio_mode="threads"
-        print_status "INFO" "GHCS selected TCG automatically because KVM is unavailable."
-    elif kvm_available; then
+    if kvm_available; then
         accel="kvm"
         cpu_model="host"
         disk_cache="none"
@@ -1575,38 +1439,13 @@ start_vm() {
     local host_mb
     host_mb=$(host_mem_limit_mb)
     if (( host_mb > 0 && MEMORY > host_mb )); then
-        if [[ "$GHCS_MODE" == "true" ]]; then
-            print_status "WARN" "⚠️  VM wants ${MEMORY}MB but only ~${host_mb}MB is available — QEMU may be killed by the container."
-        else
-            print_status "WARN" "⚠️  VM wants ${MEMORY}MB but only ~${host_mb}MB is available — QEMU may be killed. Lower MEMORY via Edit."
-        fi
+        print_status "WARN" "⚠️  VM wants ${MEMORY}MB but only ~${host_mb}MB is available — QEMU may be killed. Lower MEMORY via Edit."
     fi
 
     # ensure raw
     ensure_raw "$IMG_FILE" || return 1
 
-    # Older GHCS VMs may still have the previous 20G virtual disk; only grow it.
-    if [[ "$GHCS_MODE" == "true" ]]; then
-        local target_size current_size
-        target_size=$(disk_size_to_bytes "$GHCS_DISK_SIZE") || return 1
-        current_size=$(image_virtual_size_bytes "$IMG_FILE") || current_size=""
-        if ! [[ "$current_size" =~ ^[0-9]+$ ]]; then
-            print_status "ERROR" "Cannot read the GHCS disk size; refusing to resize it."
-            return 1
-        fi
-        if (( current_size > target_size )); then
-            print_status "ERROR" "Existing GHCS disk exceeds 400G; refusing to shrink it or misreport its size."
-            return 1
-        elif (( current_size < target_size )); then
-            if ! qemu-img resize -f raw "$IMG_FILE" "$GHCS_DISK_SIZE"; then
-                print_status "ERROR" "Could not expand the existing GHCS disk to $GHCS_DISK_SIZE."
-                return 1
-            fi
-            print_status "INFO" "Expanded existing GHCS disk to $GHCS_DISK_SIZE on /mnt."
-        fi
-    fi
-
-    # Persist selected resources only after GHCS disk migration is known to be safe.
+    # Persist the selected accelerator and matching CPU model.
     ACCEL=$accel
     CPU_MODEL=$cpu_model
     if ! save_vm_config; then
@@ -1820,10 +1659,8 @@ edit_vm_config() {
         echo "  2) Username        ($USERNAME)"
         echo "  3) Password"
         echo "  4) SSH port        ($SSH_PORT)"
-        if [[ "$GHCS_MODE" != "true" ]]; then
-            echo "  5) Memory (MB)     ($MEMORY)"
-            echo "  6) CPUs            ($CPUS)"
-        fi
+        echo "  5) Memory (MB)     ($MEMORY)"
+        echo "  6) CPUs            ($CPUS)"
         echo "  7) GUI mode        ($GUI_MODE)"
         echo "  8) Port forwards   (${PORT_FORWARDS:-none})"
         echo "  0) Back"
@@ -1868,11 +1705,9 @@ edit_vm_config() {
                     fi
                 fi ;;
             5)
-                [[ "$GHCS_MODE" != "true" ]] || { print_status "WARN" "RAM is fixed by GHCS defaults."; continue; }
                 read -rp "$(print_status "INPUT" "🧠 New memory (MB): ")" new
                 if validate_input "number" "$new"; then MEMORY="$new"; save_vm_config; fi ;;
             6)
-                [[ "$GHCS_MODE" != "true" ]] || { print_status "WARN" "CPU count is fixed by GHCS defaults."; continue; }
                 read -rp "$(print_status "INPUT" "⚡ New CPU count: ")" new
                 if validate_input "cpus" "$new"; then CPUS="$new"; save_vm_config; fi ;;
             7)
@@ -1901,7 +1736,6 @@ edit_vm_config() {
 resize_vm_disk() {
     local vm_name=$1
     local new target_size current_size
-    [[ "$GHCS_MODE" != "true" ]] || { print_status "ERROR" "Disk size is fixed on GHCS."; return 1; }
     load_vm_config "$vm_name" || return 1
 
     if is_vm_running "$vm_name"; then
@@ -2014,7 +1848,7 @@ main_menu() {
             echo "  4) 📊 Show VM info"
             echo "  5) ✏️  Edit VM configuration"
             echo "  6) 🗑️  Delete a VM"
-            if [[ "$GHCS_MODE" != "true" ]]; then echo "  7) 💾 Resize VM disk"; fi
+            echo "  7) 💾 Resize VM disk"
             echo "  8) 📈 Show VM performance"
         fi
         echo "  0) 👋 Exit"
@@ -2030,7 +1864,7 @@ main_menu() {
             4) if (( ${#vms[@]} > 0 )) && select_vm; then show_vm_info "$SELECTED_VM" || true; fi ;;
             5) if (( ${#vms[@]} > 0 )) && select_vm; then edit_vm_config "$SELECTED_VM" || true; pause; fi ;;
             6) if (( ${#vms[@]} > 0 )) && select_vm; then delete_vm "$SELECTED_VM" || true; pause; fi ;;
-            7) if [[ "$GHCS_MODE" != "true" ]] && (( ${#vms[@]} > 0 )) && select_vm; then resize_vm_disk "$SELECTED_VM" || true; pause; fi ;;
+            7) if (( ${#vms[@]} > 0 )) && select_vm; then resize_vm_disk "$SELECTED_VM" || true; pause; fi ;;
             8) if (( ${#vms[@]} > 0 )) && select_vm; then show_vm_performance "$SELECTED_VM" || true; pause; fi ;;
             0) print_status "INFO" "👋 Goodbye!"; exit 0 ;;
             *) print_status "ERROR" "❌ Invalid option"; sleep 1 ;;
@@ -2052,4 +1886,6 @@ main() {
     main_menu
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
