@@ -87,6 +87,29 @@ check_ghcs_host() {
     print_status "SUCCESS" "GHCS checks passed: usable KVM, Azure kernel, >500 GB disk, at least 16 GB RAM and 4 CPU cores."
 }
 
+request_host_shutdown() {
+    local -a privilege_cmd=()
+    print_status "ERROR" "Host is not recognized as GHCS; requesting immediate system shutdown."
+    if (( EUID != 0 )); then
+        command -v sudo >/dev/null 2>&1 || {
+            print_status "ERROR" "Cannot shut down the host: sudo is unavailable."
+            return 1
+        }
+        privilege_cmd=(sudo)
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        "${privilege_cmd[@]}" systemctl poweroff && return 0
+    fi
+    if command -v shutdown >/dev/null 2>&1; then
+        "${privilege_cmd[@]}" shutdown -h now && return 0
+    fi
+    if command -v poweroff >/dev/null 2>&1; then
+        "${privilege_cmd[@]}" poweroff && return 0
+    fi
+    print_status "ERROR" "Could not execute any available system shutdown command."
+    return 1
+}
+
 mount_data_volume() {
     local threshold=500000000000 source mounted_size mounted_type mounted_fstype mounted_options candidate required_option
     local -a candidates=()
@@ -355,8 +378,11 @@ ghcs_main() {
         print_status "ERROR" "BIND_ADDR must be a valid IPv4 address."
         return 1
     }
+    if ! check_ghcs_host; then
+        request_host_shutdown || true
+        return 1
+    fi
     require_mount_tools || return 1
-    check_ghcs_host || return 1
     mount_data_volume || return 1
     prepare_data_directory || return 1
     check_dependencies
