@@ -1369,7 +1369,7 @@ LAUNCHED_RUNNER_PID=""
 
 launch_qemu_detached() {
     local use_limit=$1 limit=$2 log_file="$VM_DIR/$VM_NAME.qemu.log"
-    local runner_pid elapsed=0 pid
+    local runner_pid attempts=0 pid
     shift 2
     [[ ! -L "$log_file" ]] || { print_status "ERROR" "QEMU log path must not be a symlink: $log_file"; return 1; }
     : >> "$log_file" || { print_status "ERROR" "Cannot write QEMU log: $log_file"; return 1; }
@@ -1389,9 +1389,9 @@ launch_qemu_detached() {
     runner_pid=$!
     LAUNCHED_RUNNER_PID=$runner_pid
 
-    # Wait for the QEMU process, monitor socket and guest console socket.
-    # A detached VM must not be reported as started when QEMU rejected its options.
-    while (( elapsed < 20 )); do
+    # Wait up to 30 seconds for QEMU, the monitor socket and guest-console socket.
+    # Each half-second poll counts once; do not kill a slow but valid startup too early.
+    while (( attempts < 60 )); do
         if [[ -S "$(monitor_sock "$VM_NAME")" ]] \
            && [[ -S "$(guest_console_sock "$VM_NAME")" ]] \
            && [[ -n "$(image_qemu_pids "$IMG_FILE")" ]]; then
@@ -1403,7 +1403,7 @@ launch_qemu_detached() {
             break
         fi
         sleep 0.5
-        elapsed=$((elapsed + 1))
+        attempts=$((attempts + 1))
     done
 
     while IFS= read -r pid; do terminate_pid "$pid" 3 || true; done < <(image_qemu_pids "$IMG_FILE")
