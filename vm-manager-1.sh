@@ -149,7 +149,7 @@ check_dependencies() {
     if ! $seed_ok; then missing+=("cloud-localds"); fi
     # graceful shutdown talks to the QEMU monitor through socat or python3
     if ! command -v socat >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
-        print_status "WARN" "Neither socat nor python3 found — ACPI shutdown and guest console are unavailable (Stop will hard-kill QEMU)"
+        print_status "WARN" "Neither socat nor python3 found — guest console and authenticated VNC are unavailable (Stop will hard-kill QEMU)"
     fi
     if (( ${#missing[@]} == 0 )); then return 0; fi
 
@@ -793,7 +793,8 @@ kill_vm_process() {
         print_status "ERROR" "VM '$vm_name' is still running; refusing to continue."
         return 1
     fi
-    rm -f -- "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")"
+    rm -f -- "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")" \
+        "$(vnc_port_file "$vm_name")" "$(vnc_password_file "$vm_name")"
 }
 
 port_listening() {
@@ -824,6 +825,22 @@ host_port_taken() {
 }
 
 ssh_port_taken() { host_port_taken "$@"; }
+
+vnc_port_file() { echo "$VM_DIR/$1.vnc-port"; }
+vnc_password_file() { echo "$VM_DIR/$1.vnc-password"; }
+
+find_free_vnc_port() {
+    local vm_name=$1 port
+    for (( port = 5900; port < 6000; port++ )); do
+        (( port != SSH_PORT )) || continue
+        if ! host_port_taken "$port" "$vm_name"; then
+            printf '%s\n' "$port"
+            return 0
+        fi
+    done
+    print_status "ERROR" "No free VNC port is available in 5900-5999."
+    return 1
+}
 
 # pick a VM interactively → sets global SELECTED_VM (no subshell, prompts stay visible)
 SELECTED_VM=""
@@ -1212,6 +1229,7 @@ setup_vm_image() {
 stop_vm() {
     local vm_name=$1
     if ! is_vm_running "$vm_name"; then
+        rm -f -- "$(vnc_port_file "$vm_name")" "$(vnc_password_file "$vm_name")"
         print_status "WARN" "⚠️  VM $vm_name is not running"
         return 0
     fi
@@ -1219,14 +1237,16 @@ stop_vm() {
     if send_monitor_cmd "$(monitor_sock "$vm_name")" "system_powerdown"; then
         print_status "INFO" "⏻  Sent ACPI shutdown — waiting up to 30s for the guest to power off..."
         if wait_vm_exit "$vm_name" 30; then
-            rm -f -- "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")"
+            rm -f -- "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")" \
+                "$(vnc_port_file "$vm_name")" "$(vnc_password_file "$vm_name")"
             print_status "SUCCESS" "✅ VM $vm_name shut down cleanly"
             return 0
         fi
         print_status "WARN" "⚠️  Guest did not power off in time — forcing stop"
     fi
     kill_vm_process "$vm_name" || return 1
-    rm -f -- "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")"
+    rm -f -- "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")" \
+        "$(vnc_port_file "$vm_name")" "$(vnc_password_file "$vm_name")"
     print_status "SUCCESS" "✅ VM $vm_name stopped"
 }
 
@@ -1243,7 +1263,7 @@ open_guest_console() {
         return 1
     fi
 
-    print_status "INFO" "Connected to '$vm_name' guest serial console. Press Ctrl+] to disconnect; the VM will keep running."
+    print_status "INFO" "Connected to '$vm_name' guest serial console. Press Ctrl+E to disconnect; the VM will keep running."
     if command -v python3 >/dev/null 2>&1; then
         python3 -c '
 import os, select, socket, sys, termios, tty
@@ -1266,7 +1286,7 @@ try:
         readable, _, _ = select.select([stdin_fd, conn], [], [])
         if stdin_fd in readable:
             data = os.read(stdin_fd, 4096)
-            if not data or b"\x1d" in data:
+            if not data or b"\x05" in data:
                 break
             conn.sendall(data)
         if conn in readable:
@@ -1280,13 +1300,41 @@ finally:
     conn.close()
 ' "$console_socket" || rc=$?
     elif command -v socat >/dev/null 2>&1; then
-        socat -,rawer,escape=0x1d "UNIX-CONNECT:$console_socket" || rc=$?
+        socat -,rawer,escape=0x05 "UNIX-CONNECT:$console_socket" || rc=$?
     else
         print_status "ERROR" "Opening the guest console requires python3 or socat."
         return 1
     fi
     (( rc == 0 )) || return "$rc"
     print_status "INFO" "Console disconnected; VM '$vm_name' is still running."
+}
+
+show_vnc_connection() {
+    local vm_name=$1 port_file password_file vnc_port vnc_password
+    load_vm_config "$vm_name" || return 1
+    if ! is_vm_running "$vm_name"; then
+        print_status "ERROR" "VM '$vm_name' is not running; start it before connecting over VNC."
+        return 1
+    fi
+    port_file=$(vnc_port_file "$vm_name")
+    password_file=$(vnc_password_file "$vm_name")
+    [[ -f "$port_file" && ! -L "$port_file" && -f "$password_file" && ! -L "$password_file" ]] || {
+        print_status "ERROR" "VNC details are unavailable. Stop and start this VM with the updated manager first."
+        return 1
+    }
+    IFS= read -r vnc_port < "$port_file" || return 1
+    IFS= read -r vnc_password < "$password_file" || return 1
+    [[ "$vnc_port" =~ ^59[0-9]{2}$ && "$vnc_password" =~ ^[a-f0-9]{8}$ ]] || {
+        print_status "ERROR" "The saved VNC connection details are invalid."
+        return 1
+    }
+    if ! port_listening "$vnc_port"; then
+        print_status "ERROR" "The recorded VNC port is not listening; restart the VM to refresh its VNC endpoint."
+        return 1
+    fi
+    print_status "INFO" "VNC listens on loopback only: vncviewer 127.0.0.1::$vnc_port"
+    print_status "INFO" "VNC password: $vnc_password"
+    print_status "INFO" "For remote access, create an SSH tunnel to the host forwarding TCP $vnc_port to 127.0.0.1:$vnc_port."
 }
 
 LAUNCHED_RUNNER_PID=""
@@ -1354,6 +1402,11 @@ start_vm() {
         fi
     fi
 
+    if ! command -v socat >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+        print_status "ERROR" "Starting an authenticated VNC server requires python3 or socat for the QEMU monitor."
+        return 1
+    fi
+
     # lock guard
     if ! check_image_lock "$IMG_FILE" "$vm_name"; then
         print_status "ERROR" "🔒 Cannot start VM: Image file is locked by another process"
@@ -1381,6 +1434,14 @@ start_vm() {
         print_status "ERROR" "The configured SSH port is in use; resolve the conflict before starting this VM."
         return 1
     fi
+
+    local vnc_port vnc_display vnc_password vnc_port_path vnc_password_path
+    vnc_port=$(find_free_vnc_port "$vm_name") || return 1
+    vnc_display=$((vnc_port - 5900))
+    vnc_password=$(openssl rand -hex 4) || { print_status "ERROR" "Could not generate a VNC password."; return 1; }
+    [[ "$vnc_password" =~ ^[a-f0-9]{8}$ ]] || { print_status "ERROR" "Generated VNC password has an invalid format."; return 1; }
+    vnc_port_path=$(vnc_port_file "$vm_name")
+    vnc_password_path=$(vnc_password_file "$vm_name")
 
     # sanity checks
     if [[ ! -f "$IMG_FILE" ]]; then
@@ -1515,8 +1576,9 @@ start_vm() {
         -netdev "user,id=net0,${hostfwd}"
     )
 
-    # Keep guest video off the terminal; serial I/O stays on a private Unix socket.
-    qemu_cmd+=( -vga none -device virtio-gpu-pci -display none )
+    # VNC serves the guest display on loopback only; serial I/O stays on its private Unix socket.
+    qemu_cmd+=( -vga none -device virtio-gpu-pci -device usb-tablet \
+        -display "vnc=127.0.0.1:${vnc_display},password=on" )
 
     # shared extras
     qemu_cmd+=(
@@ -1534,12 +1596,15 @@ start_vm() {
     echo
     echo "📊 VM: $vm_name | accel: $accel | cpu: $cpu_model | RAM: ${MEMORY}MB | CPUs: $CPUS | disk: raw+virtio"
     print_status "INFO" "🔌 SSH: ssh -p ${SSH_PORT} ${USERNAME}@localhost"
+    print_status "INFO" "🖥️  VNC will listen on 127.0.0.1::$vnc_port; view its password with menu option 9."
     echo
 
     # fire
     [[ ! -L "$console_socket" ]] || { print_status "ERROR" "Guest console socket path must not be a symlink."; return 1; }
     [[ ! -d "$console_socket" ]] || { print_status "ERROR" "Guest console socket path is a directory."; return 1; }
-    rm -f -- "$(monitor_sock "$vm_name")" "$console_socket"
+    [[ ! -L "$vnc_port_path" && ! -L "$vnc_password_path" ]] || { print_status "ERROR" "VNC metadata paths must not be symlinks."; return 1; }
+    [[ ! -d "$vnc_port_path" && ! -d "$vnc_password_path" ]] || { print_status "ERROR" "VNC metadata paths must not be directories."; return 1; }
+    rm -f -- "$(monitor_sock "$vm_name")" "$console_socket" "$vnc_port_path" "$vnc_password_path"
     local use_cpulimit=false cpu_limit=0
     if [[ "$accel" == "kvm" ]]; then
         use_cpulimit=true
@@ -1606,9 +1671,24 @@ start_vm() {
     fi
     if (( rc != 0 )); then
         print_status "ERROR" "❌ QEMU exited with error (code $rc)"
-        rm -f "${IMG_FILE}.lock" "$(monitor_sock "$vm_name")" 2>/dev/null || true
+        rm -f -- "${IMG_FILE}.lock" "$(monitor_sock "$vm_name")" "$vnc_port_path" "$vnc_password_path" 2>/dev/null || true
         return 1
     fi
+    if ! port_listening "$vnc_port" || ! send_monitor_cmd "$(monitor_sock "$vm_name")" "set_password vnc $vnc_password"; then
+        print_status "ERROR" "VNC did not become ready or its password could not be configured; stopping the VM."
+        kill_vm_process "$vm_name" || return 1
+        rm -f -- "$vnc_port_path" "$vnc_password_path"
+        return 1
+    fi
+    if ! { printf '%s\n' "$vnc_port" > "$vnc_port_path" &&
+          printf '%s\n' "$vnc_password" > "$vnc_password_path" &&
+          chmod 600 -- "$vnc_port_path" "$vnc_password_path"; }; then
+        print_status "ERROR" "Could not save private VNC connection details; stopping the VM."
+        kill_vm_process "$vm_name" || return 1
+        rm -f -- "$vnc_port_path" "$vnc_password_path"
+        return 1
+    fi
+    print_status "INFO" "VNC is ready at 127.0.0.1::$vnc_port; choose menu option 9 to view its password."
     print_status "INFO" "VM $vm_name remains active in the background; use Stop from this manager to shut it down."
 }
 
@@ -1755,7 +1835,8 @@ delete_vm() {
     fi
     rm -f -- "$IMG_FILE" "${IMG_FILE}.lock" "$SEED_FILE" "${UEFI_VARS_FILE:-}" \
         "$VM_DIR/$vm_name.qemu.log" "$VM_DIR/$vm_name.serial.log" \
-        "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")" "$VM_DIR/$vm_name.conf"
+        "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")" \
+        "$(vnc_port_file "$vm_name")" "$(vnc_password_file "$vm_name")" "$VM_DIR/$vm_name.conf"
     print_status "SUCCESS" "✅ VM '$vm_name' deleted"
 }
 
@@ -1818,6 +1899,7 @@ main_menu() {
             echo "  6) 🗑️  Delete a VM"
             echo "  7) 📈 Show VM performance"
             echo "  8) 🖥️  Open guest console"
+            echo "  9) 🖥️  Show VNC connection"
         fi
         echo "  0) 👋 Exit"
         echo
@@ -1834,6 +1916,7 @@ main_menu() {
             6) if (( ${#vms[@]} > 0 )) && select_vm; then delete_vm "$SELECTED_VM" || true; pause; fi ;;
             7) if (( ${#vms[@]} > 0 )) && select_vm; then show_vm_performance "$SELECTED_VM" || true; pause; fi ;;
             8) if (( ${#vms[@]} > 0 )) && select_vm; then open_guest_console "$SELECTED_VM" || true; fi ;;
+            9) if (( ${#vms[@]} > 0 )) && select_vm; then show_vnc_connection "$SELECTED_VM" || true; pause; fi ;;
             0) print_status "INFO" "👋 Goodbye!"; exit 0 ;;
             *) print_status "ERROR" "❌ Invalid option"; sleep 1 ;;
         esac
