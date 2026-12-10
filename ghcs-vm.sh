@@ -18,7 +18,7 @@ GHCS_VM_DIR=/mnt/minhneko-vms
 
 require_mount_tools() {
     local missing=() tool
-    for tool in lsblk mountpoint findmnt nproc; do
+    for tool in find findmnt lsblk mountpoint nproc readlink sed stat; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
     if (( ${#missing[@]} > 0 )); then
@@ -27,56 +27,212 @@ require_mount_tools() {
     fi
 }
 
+require_preflight_tools() {
+    local missing=() tool
+    for tool in awk cat grep lsblk nproc uname; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    if (( ${#missing[@]} > 0 )); then
+        print_status "ERROR" "Cannot safely identify a GHCS host; missing preflight tools: ${missing[*]}. No shutdown was attempted."
+        return 1
+    fi
+}
+
+GHCS_MNT_DEVICE=""
+
+pin_and_validate_data_mount() {
+    local current_device cwd_device options required_option
+    mountpoint -q /mnt || {
+        print_status "ERROR" "/mnt is no longer mounted; refusing to access GHCS VM storage."
+        return 1
+    }
+    [[ ! -L /mnt && -d /mnt ]] || {
+        print_status "ERROR" "/mnt is not a real directory."
+        return 1
+    }
+    current_device=$(stat -c '%d' -- /mnt) || return 1
+    cwd_device=$(stat -c '%d' -- .) || return 1
+    if [[ -z "$GHCS_MNT_DEVICE" || "$current_device" != "$GHCS_MNT_DEVICE" || "$cwd_device" != "$GHCS_MNT_DEVICE" ]]; then
+        print_status "ERROR" "The pinned /mnt filesystem changed; refusing to use VM storage."
+        return 1
+    fi
+    options=$(findmnt -n -o OPTIONS --target /mnt 2>/dev/null) || return 1
+    for required_option in nodev nosuid noexec; do
+        case ",$options," in
+            *",$required_option,"*) ;;
+            *)
+                print_status "ERROR" "/mnt lost its required $required_option mount option."
+                return 1
+                ;;
+        esac
+    done
+    if [[ -n "$GHCS_VM_DIR" && -d "$GHCS_VM_DIR" ]]; then
+        current_device=$(stat -c '%d' -- "$GHCS_VM_DIR") || return 1
+        [[ "$current_device" == "$GHCS_MNT_DEVICE" ]] || {
+            print_status "ERROR" "GHCS VM storage is no longer on the pinned /mnt filesystem."
+            return 1
+        }
+    fi
+}
+
 ghcs_has_large_disk() {
-    lsblk -b -n -r -p -o SIZE,TYPE 2>/dev/null |
-        awk '$1 ~ /^[0-9]+$/ && $1 > 500000000000 && ($2 == "disk" || $2 == "part") { found=1 } END { exit !found }'
+    local devices
+    devices=$(lsblk -b -n -r -p -o SIZE,TYPE 2>/dev/null) || return 2
+    awk '$1 ~ /^[0-9]+$/ && $1 > 500000000000 && ($2 == "disk" || $2 == "part") { found=1 } END { exit !found }' <<< "$devices"
+}
+
+decode_mountinfo_field() {
+    local value=$1
+    value=${value//\\040/ }
+    value=${value//\\011/$'\t'}
+    value=${value//\\012/$'\n'}
+    value=${value//\\134/\\}
+    printf '%s' "$value"
+}
+
+ghcs_cgroup_limit_at_path() {
+    local process_path=$1 mount_root=$2 mount_point=$3 limit_file=$4 relative dir limit min_limit=0 parent
+    if [[ "$mount_root" == / ]]; then
+        relative=${process_path#/}
+    elif [[ "$process_path" == "$mount_root" ]]; then
+        relative=""
+    elif [[ "$process_path" == "$mount_root"/* ]]; then
+        relative=${process_path#"$mount_root"/}
+    else
+        return 1
+    fi
+
+    if [[ "$mount_point" == / ]]; then
+        dir="/$relative"
+    else
+        dir="${mount_point%/}/$relative"
+    fi
+    while [[ "$dir" == "$mount_point" || "$dir" == "$mount_point"/* ]]; do
+        if [[ -r "$dir/$limit_file" ]]; then
+            limit=$(cat -- "$dir/$limit_file" 2>/dev/null || true)
+            if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit > 0 && (min_limit == 0 || limit < min_limit) )); then
+                min_limit=$limit
+            fi
+        fi
+        [[ "$dir" == "$mount_point" ]] && break
+        parent=${dir%/*}
+        [[ -n "$parent" ]] || parent=/
+        dir=$parent
+    done
+    (( min_limit > 0 )) || return 1
+    printf '%s\n' "$min_limit"
 }
 
 ghcs_memory_capacity_bytes() {
-    local total_kb capacity_bytes file limit
-    total_kb=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)
+    local cgroup_file=${1:-/proc/self/cgroup} mountinfo_file=${2:-/proc/self/mountinfo}
+    local meminfo_file=${3:-/proc/meminfo} total_kb capacity_bytes hierarchy controllers process_path
+    local line before after mount_root mount_point fs_type super_options limit cgroup_v2_path="" cgroup_v1_path=""
+    local -a fields=() fs_fields=()
+    total_kb=$(awk '/^MemTotal:/ { print $2; exit }' "$meminfo_file" 2>/dev/null || true)
     [[ "$total_kb" =~ ^[0-9]+$ ]] || return 1
     capacity_bytes=$((total_kb * 1024))
-    for file in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
-        [[ -r "$file" ]] || continue
-        limit=$(cat -- "$file" 2>/dev/null || true)
+
+    while IFS=: read -r hierarchy controllers process_path; do
+        if [[ "$hierarchy" == 0 && -z "$controllers" ]]; then
+            cgroup_v2_path=$process_path
+        elif [[ ",$controllers," == *,memory,* ]]; then
+            cgroup_v1_path=$process_path
+        fi
+    done < "$cgroup_file"
+
+    while IFS= read -r line; do
+        [[ "$line" == *" - "* ]] || continue
+        before=${line%% - *}
+        after=${line#* - }
+        read -r -a fields <<< "$before"
+        read -r -a fs_fields <<< "$after"
+        ((${#fields[@]} >= 5 && ${#fs_fields[@]} >= 3)) || continue
+        mount_root=$(decode_mountinfo_field "${fields[3]}")
+        mount_point=$(decode_mountinfo_field "${fields[4]}")
+        fs_type=${fs_fields[0]}
+        super_options=${fs_fields[2]}
+
+        if [[ "$fs_type" == cgroup2 && -n "$cgroup_v2_path" ]]; then
+            limit=$(ghcs_cgroup_limit_at_path "$cgroup_v2_path" "$mount_root" "$mount_point" memory.max 2>/dev/null || true)
+        elif [[ "$fs_type" == cgroup && ",$super_options," == *,memory,* && -n "$cgroup_v1_path" ]]; then
+            limit=$(ghcs_cgroup_limit_at_path "$cgroup_v1_path" "$mount_root" "$mount_point" memory.limit_in_bytes 2>/dev/null || true)
+        else
+            continue
+        fi
         if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit > 0 && limit < capacity_bytes )); then
             capacity_bytes=$limit
         fi
-    done
+    done < "$mountinfo_file"
     printf '%s\n' "$capacity_bytes"
 }
 
+ghcs_kvm_device_present() {
+    [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]
+}
+
 ghcs_kvm_is_usable() {
-    [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || return 1
+    ghcs_kvm_device_present || return 1
     kvm_device_ready && kvm_available
 }
 
 check_ghcs_host() {
-    local kernel memory_bytes cpu_count
+    local kernel memory_bytes cpu_count disk_rc
     local -a failures=()
+    GHCS_PREFLIGHT_CONFIRMED_FAILURE=false
+    GHCS_PREFLIGHT_INDETERMINATE=false
 
-    if ! ghcs_kvm_is_usable; then
+    if ! ghcs_kvm_device_present; then
         failures+=("/dev/kvm or hardware KVM is unavailable or not usable")
+        GHCS_PREFLIGHT_CONFIRMED_FAILURE=true
+    elif ! kvm_device_ready; then
+        failures+=("CPU virtualization flags or /dev/kvm are unavailable")
+        GHCS_PREFLIGHT_CONFIRMED_FAILURE=true
+    elif ! command -v python3 >/dev/null 2>&1; then
+        failures+=("KVM usability cannot be verified because python3 is missing")
+        GHCS_PREFLIGHT_INDETERMINATE=true
+    elif ! kvm_available; then
+        failures+=("KVM cannot create a VM and vCPU")
+        GHCS_PREFLIGHT_CONFIRMED_FAILURE=true
     fi
 
     kernel=$(uname -r 2>/dev/null || true)
-    if [[ "${kernel,,}" != *azure* ]]; then
+    if [[ -z "$kernel" ]]; then
+        failures+=("kernel release could not be read")
+        GHCS_PREFLIGHT_INDETERMINATE=true
+    elif [[ "${kernel,,}" != *azure* ]]; then
         failures+=("kernel release does not contain 'azure' (found: ${kernel:-unknown})")
+        GHCS_PREFLIGHT_CONFIRMED_FAILURE=true
     fi
 
-    if ! ghcs_has_large_disk; then
-        failures+=("no disk or partition larger than 500 GB was found")
+    if ghcs_has_large_disk; then
+        :
+    else
+        disk_rc=$?
+        if (( disk_rc == 2 )); then
+            failures+=("disk capacity could not be determined")
+            GHCS_PREFLIGHT_INDETERMINATE=true
+        else
+            failures+=("no disk or partition larger than 500 GB was found")
+            GHCS_PREFLIGHT_CONFIRMED_FAILURE=true
+        fi
     fi
 
     memory_bytes=$(ghcs_memory_capacity_bytes 2>/dev/null || true)
-    if [[ ! "$memory_bytes" =~ ^[0-9]+$ ]] || (( memory_bytes < 16000000000 )); then
+    if [[ ! "$memory_bytes" =~ ^[0-9]+$ ]]; then
+        failures+=("memory capacity could not be determined")
+        GHCS_PREFLIGHT_INDETERMINATE=true
+    elif (( memory_bytes < 16000000000 )); then
         failures+=("available memory capacity is below 16 GB")
+        GHCS_PREFLIGHT_CONFIRMED_FAILURE=true
     fi
 
     cpu_count=$(nproc 2>/dev/null || true)
-    if [[ ! "$cpu_count" =~ ^[0-9]+$ ]] || (( cpu_count < 4 )); then
+    if [[ ! "$cpu_count" =~ ^[0-9]+$ ]]; then
+        failures+=("available CPU core count could not be determined")
+        GHCS_PREFLIGHT_INDETERMINATE=true
+    elif (( cpu_count < 4 )); then
         failures+=("fewer than 4 CPU cores are available")
+        GHCS_PREFLIGHT_CONFIRMED_FAILURE=true
     fi
 
     if (( ${#failures[@]} > 0 )); then
@@ -88,25 +244,36 @@ check_ghcs_host() {
 }
 
 request_host_shutdown() {
-    local -a privilege_cmd=()
+    local -a shutdown_cmd=()
     print_status "ERROR" "Host is not recognized as GHCS; requesting immediate system shutdown."
-    if (( EUID != 0 )); then
-        command -v sudo >/dev/null 2>&1 || {
-            print_status "ERROR" "Cannot shut down the host: sudo is unavailable."
-            return 1
-        }
-        privilege_cmd=(sudo)
-    fi
     if command -v systemctl >/dev/null 2>&1; then
-        "${privilege_cmd[@]}" systemctl poweroff && return 0
+        shutdown_cmd=(systemctl poweroff)
+        run_shutdown_command "${shutdown_cmd[@]}" && return 0
     fi
     if command -v shutdown >/dev/null 2>&1; then
-        "${privilege_cmd[@]}" shutdown -h now && return 0
+        shutdown_cmd=(shutdown -h now)
+        run_shutdown_command "${shutdown_cmd[@]}" && return 0
     fi
     if command -v poweroff >/dev/null 2>&1; then
-        "${privilege_cmd[@]}" poweroff && return 0
+        shutdown_cmd=(poweroff)
+        run_shutdown_command "${shutdown_cmd[@]}" && return 0
     fi
     print_status "ERROR" "Could not execute any available system shutdown command."
+    return 1
+}
+
+run_shutdown_command() {
+    if (( EUID == 0 )); then
+        "$@"
+        return $?
+    fi
+    if "$@"; then
+        return 0
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+        return $?
+    fi
     return 1
 }
 
@@ -202,6 +369,7 @@ mount_data_volume() {
 
 prepare_data_directory() {
     local owner mode mnt_device vm_device
+    pin_and_validate_data_mount || return 1
     [[ ! -L /mnt && -d /mnt ]] || {
         print_status "ERROR" "/mnt is not a real directory."
         return 1
@@ -292,6 +460,7 @@ choose_ssh_port() {
 
 create_ghcs_vm() {
     local os
+    pin_and_validate_data_mount || return 1
     echo "Select the operating system for your VM:"
     choose_os || return 1
 
@@ -329,6 +498,7 @@ create_ghcs_vm() {
 
     # Require OVMF before downloading a potentially large cloud image.
     prepare_uefi_nvram || return 1
+    pin_and_validate_data_mount || return 1
     setup_vm_image || return 1
     save_vm_config || return 1
     print_status "SUCCESS" "Created $VM_NAME with UEFI, 4 vCPUs, 14 GiB RAM and a 400 GiB disk."
@@ -336,6 +506,7 @@ create_ghcs_vm() {
 
 prepare_existing_vm() {
     local vm_name=$1 current_size target_size
+    pin_and_validate_data_mount || return 1
     load_vm_config "$vm_name" || return 1
     if is_vm_running "$vm_name"; then
         print_status "INFO" "VM '$vm_name' is already running; leaving it running."
@@ -345,6 +516,11 @@ prepare_existing_vm() {
         print_status "ERROR" "VM disk is missing: $IMG_FILE"
         return 1
     }
+    check_image_lock "$IMG_FILE" "$vm_name" || {
+        print_status "ERROR" "Refusing to modify an image that is in use or locked."
+        return 1
+    }
+    pin_and_validate_data_mount || return 1
     ensure_raw "$IMG_FILE" || return 1
     current_size=$(image_virtual_size_bytes "$IMG_FILE") || current_size=""
     target_size=$(disk_size_to_bytes "$GHCS_VM_DISK_SIZE") || return 1
@@ -352,17 +528,18 @@ prepare_existing_vm() {
         print_status "ERROR" "Cannot read the existing VM disk size; refusing to resize it."
         return 1
     }
-    if (( current_size > target_size )); then
-        print_status "ERROR" "Existing disk is larger than 400G; refusing to shrink it."
-        return 1
-    fi
     if (( current_size < target_size )); then
         qemu-img resize -f raw "$IMG_FILE" "$GHCS_VM_DISK_SIZE" || {
             print_status "ERROR" "Could not expand the existing VM disk to 400G."
             return 1
         }
+        DISK_SIZE=$GHCS_VM_DISK_SIZE
+    else
+        DISK_SIZE="${current_size}B"
+        if (( current_size > target_size )); then
+            print_status "WARN" "Existing disk is larger than 400G; keeping its exact ${current_size}-byte virtual size without shrinking."
+        fi
     fi
-    DISK_SIZE=$GHCS_VM_DISK_SIZE
     MEMORY=$GHCS_VM_MEMORY_MB
     CPUS=$GHCS_VM_CPUS
     if [[ "$FIRMWARE" != "uefi" ]]; then
@@ -378,15 +555,27 @@ ghcs_main() {
         print_status "ERROR" "BIND_ADDR must be a valid IPv4 address."
         return 1
     }
+    require_preflight_tools || return 1
     if ! check_ghcs_host; then
-        request_host_shutdown || true
+        if [[ "$GHCS_PREFLIGHT_CONFIRMED_FAILURE" == true ]]; then
+            request_host_shutdown || return 1
+        else
+            print_status "ERROR" "GHCS status is indeterminate; refusing to shut down or use this host."
+        fi
         return 1
     fi
     require_mount_tools || return 1
     mount_data_volume || return 1
+    GHCS_MNT_DEVICE=$(stat -c '%d' -- /mnt) || return 1
+    cd -- /mnt || {
+        print_status "ERROR" "Cannot pin the mounted GHCS data volume."
+        return 1
+    }
+    pin_and_validate_data_mount || return 1
     prepare_data_directory || return 1
     check_dependencies
 
+    pin_and_validate_data_mount || return 1
     mapfile -t vms < <(get_vm_list)
     if (( ${#vms[@]} == 0 )); then
         create_ghcs_vm || return 1
@@ -419,6 +608,7 @@ ghcs_main() {
             return 1
         fi
     fi
+    pin_and_validate_data_mount || return 1
     start_vm "$vm_name"
 }
 

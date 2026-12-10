@@ -128,8 +128,11 @@ initialize_storage() {
         if (( EUID == 0 )); then
             home=/root
         else
-            home=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)
-            [[ "$home" == /home/* ]] || home=/root
+            home=$(getent passwd "$EUID" 2>/dev/null | cut -d: -f6 || true)
+            [[ -n "$home" ]] || {
+                print_status "ERROR" "Cannot determine the current user's home directory."
+                return 1
+            }
         fi
         VM_DIR="$home/minhneko-vms"
     fi
@@ -413,14 +416,18 @@ validate_input() {
                 print_status "ERROR" "CPU count must be between 1 and 256"; return 1
             fi ;;
         "size")
-            if ! [[ "$value" =~ ^([0-9]{1,8})([GgMm])$ ]]; then
-                print_status "ERROR" "Must be a size such as 20G or 512M"; return 1
-            fi
-            amount=$((10#${BASH_REMATCH[1]})); unit=${BASH_REMATCH[2]^^}
-            if [[ "$unit" == "G" ]]; then
-                (( amount >= 1 && amount <= 16384 )) || { print_status "ERROR" "Disk size must be at most 16384G"; return 1; }
+            if [[ "$value" =~ ^([0-9]{1,18})[Bb]$ ]]; then
+                amount=$((10#${BASH_REMATCH[1]}))
+                (( amount > 0 )) || { print_status "ERROR" "Byte-sized disk must be greater than zero."; return 1; }
+            elif [[ "$value" =~ ^([0-9]{1,8})([GgMm])$ ]]; then
+                amount=$((10#${BASH_REMATCH[1]})); unit=${BASH_REMATCH[2]^^}
+                if [[ "$unit" == "G" ]]; then
+                    (( amount >= 1 && amount <= 16384 )) || { print_status "ERROR" "Disk size must be at most 16384G"; return 1; }
+                else
+                    (( amount >= 512 && amount <= 16777216 )) || { print_status "ERROR" "M-sized disk must be between 512M and 16777216M"; return 1; }
+                fi
             else
-                (( amount >= 512 && amount <= 16777216 )) || { print_status "ERROR" "M-sized disk must be between 512M and 16777216M"; return 1; }
+                print_status "ERROR" "Must be a size such as 20G or 512M"; return 1
             fi ;;
         "port")
             if ! [[ "$value" =~ ^[0-9]{1,5}$ ]] || (( 10#$value < 23 || 10#$value > 65535 )); then
@@ -444,6 +451,12 @@ validate_input() {
 
 disk_size_to_bytes() {
     local size=$1 amount unit
+    if [[ "$size" =~ ^([0-9]{1,18})[Bb]$ ]]; then
+        amount=$((10#${BASH_REMATCH[1]}))
+        (( amount > 0 )) || return 1
+        printf '%s\n' "$amount"
+        return 0
+    fi
     [[ "$size" =~ ^([0-9]{1,8})([GgMm])$ ]] || return 1
     amount=$((10#${BASH_REMATCH[1]}))
     unit=${BASH_REMATCH[2]^^}
@@ -986,19 +999,23 @@ build_seed_image() {
 }
 
 create_seed_iso() {
-    local tmpd ud md seed_tmp password_hash password_input=${PASSWORD:-}
+    local tmpd ud md seed_tmp password_hash password_input=${PASSWORD:-} login_shell=/bin/bash
+    unset PASSWORD
+    PASSWORD=""
     [[ -n "$password_input" ]] || { print_status "ERROR" "Password cannot be empty."; return 1; }
+    [[ "${OS_TYPE:-}" == "alpine" ]] && login_shell=/bin/ash
     tmpd=$(mktemp -d "$VM_DIR/.seed.XXXXXX") || return 1
     chmod 700 -- "$tmpd"
     ud="$tmpd/user-data"
     md="$tmpd/meta-data"
     seed_tmp="$tmpd/seed.iso"
-    password_hash=$(printf '%s' "$PASSWORD" | openssl passwd -6 -stdin | tr -d '\n') || {
+    password_hash=$(printf '%s' "$password_input" | openssl passwd -6 -stdin | tr -d '\n') || {
+        password_input=""
         rm -rf -- "$tmpd"
         print_status "ERROR" "Failed to hash the VM password."
         return 1
     }
-    PASSWORD=""
+    password_input=""
     [[ "$password_hash" =~ ^\$6\$[A-Za-z0-9./$]+$ ]] || { rm -rf -- "$tmpd"; return 1; }
 
     cat > "$ud" <<EOF
@@ -1009,7 +1026,7 @@ disable_root: true
 users:
   - name: $USERNAME
     sudo: "ALL=(ALL) ALL"
-    shell: /bin/bash
+    shell: $login_shell
     lock_passwd: false
     passwd: '$password_hash'
 chpasswd:
@@ -1042,8 +1059,15 @@ EOF
 
 prompt_vm_password() {
     local prompt=${1:-"VM password (cannot be empty): "}
+    unset PASSWORD
     while true; do
-        read -rsp "$prompt" PASSWORD
+        if ! read -rsp "$prompt" PASSWORD; then
+            echo
+            unset PASSWORD
+            PASSWORD=""
+            print_status "ERROR" "Password input ended before a non-empty password was entered."
+            return 1
+        fi
         echo
         if [[ -n "$PASSWORD" ]]; then return 0; fi
         PASSWORD=""
@@ -1114,7 +1138,7 @@ create_new_vm() {
     done
 
     # The non-empty password is used only for the cloud-init seed and is never saved.
-    prompt_vm_password "$(print_status "INPUT" "🔑 Enter password (cannot be empty): ")"
+    prompt_vm_password "$(print_status "INPUT" "🔑 Enter password (cannot be empty): ")" || return 1
 
         while true; do
             read -rp "$(print_status "INPUT" "💾 Disk size (default: 20G): ")" DISK_SIZE
