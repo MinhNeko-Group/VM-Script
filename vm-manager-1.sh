@@ -1446,11 +1446,8 @@ start_vm() {
         -netdev "user,id=net0,${hostfwd}"
     )
 
-    # Always use a headless display with the 2D virtio GPU.
-    local serial_log="$VM_DIR/$vm_name.serial.log"
-    [[ ! -L "$serial_log" ]] || { print_status "ERROR" "Serial log path must not be a symlink: $serial_log"; return 1; }
-    qemu_cmd+=( -vga none -device virtio-gpu-pci -display none -serial "file:$serial_log" )
-    print_status "INFO" "📟 Headless mode — guest serial output is saved to $serial_log"
+    # Keep guest video and serial output off the terminal; control stays on the Unix monitor socket.
+    qemu_cmd+=( -vga none -device virtio-gpu-pci -display none -serial null )
 
     # shared extras
     qemu_cmd+=(
@@ -1748,8 +1745,7 @@ main_menu() {
             echo "  4) 📊 Show VM info"
             echo "  5) ✏️  Edit VM configuration"
             echo "  6) 🗑️  Delete a VM"
-            echo "  7) 💾 Resize VM disk"
-            echo "  8) 📈 Show VM performance"
+            echo "  7) 📈 Show VM performance"
         fi
         echo "  0) 👋 Exit"
         echo
@@ -1764,8 +1760,7 @@ main_menu() {
             4) if (( ${#vms[@]} > 0 )) && select_vm; then show_vm_info "$SELECTED_VM" || true; fi ;;
             5) if (( ${#vms[@]} > 0 )) && select_vm; then edit_vm_config "$SELECTED_VM" || true; pause; fi ;;
             6) if (( ${#vms[@]} > 0 )) && select_vm; then delete_vm "$SELECTED_VM" || true; pause; fi ;;
-            7) if (( ${#vms[@]} > 0 )) && select_vm; then resize_vm_disk "$SELECTED_VM" || true; pause; fi ;;
-            8) if (( ${#vms[@]} > 0 )) && select_vm; then show_vm_performance "$SELECTED_VM" || true; pause; fi ;;
+            7) if (( ${#vms[@]} > 0 )) && select_vm; then show_vm_performance "$SELECTED_VM" || true; pause; fi ;;
             0) print_status "INFO" "👋 Goodbye!"; exit 0 ;;
             *) print_status "ERROR" "❌ Invalid option"; sleep 1 ;;
         esac
