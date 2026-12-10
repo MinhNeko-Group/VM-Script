@@ -20,12 +20,8 @@ VM_DIR="${VM_DIR:-}"
 declare -A OS_OPTIONS=(
     ["Ubuntu 24.04 LTS"]="ubuntu|noble|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/ubuntu-24.04-server-minhneko-cloud-amd64.img|ubuntu-vm|ubuntu|sha256:215f72f76065f988514a6c8a892d8764464e390d7bc2ff46607c9a33df53e176"
     ["Ubuntu 22.04 LTS"]="ubuntu|jammy|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/ubuntu-22.04-server-minhneko-cloud-amd64.img|ubuntu-vm|ubuntu|sha256:fd581a60d14abc4900bc7a74d72191c28d953fcec2c18b862a81eb0fb94f6d09"
-    ["Ubuntu 20.04 LTS"]="ubuntu|focal|https://cloud-images.ubuntu.com/focal/current/focal-server-cloudimg-amd64.img|ubuntu-vm|ubuntu|sha256:18f2977d77dfea1b74aee14533bd21c34f789139e949c57023b7364894b7e5e9"
     ["Debian 13"]="debian|trixie|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-13-server-minhneko-cloud-amd64.img|debian-vm|debian|sha256:0f494dc242abf9969fd4da5364fd1f46a6e26f938d923cb2335d72a8e1a52552"
     ["Debian 12"]="debian|bookworm|https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-6.18-qemu-20261208/debian-12-server-minhneko-cloud-amd64.img|debian-vm|debian|sha256:1ff14f4f895705ae3bc3b6d987f46883e408ad4b9a4d5fe301a2989badcdbf15"
-    ["Debian 11"]="debian|bullseye|https://cloud.debian.org/images/cloud/bullseye/latest/debian-11-genericcloud-amd64.qcow2|debian-vm|debian|sha512:eca21286cadc03444eba75c35c30869707c39867b7cd4a78fa315a021243e21898d2675f5de2c5d8bd1e33753d01a7364cd1f479dbcbd7ea83d72612219ffda5"
-    ["Fedora 39"]="fedora|39|https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/39/Cloud/x86_64/images/Fedora-Cloud-Base-39-1.5.x86_64.qcow2|fedora-vm|fedora|sha256:ab5be5058c5c839528a7d6373934e0ce5ad6c8f80bd71ed3390032027da52f37"
-    ["Alpine 3.19"]="alpine|3.19|https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/cloud/nocloud_alpine-3.19.0-x86_64-bios-cloudinit-r0.qcow2|alpine-vm|alpine|sha512:0edbf148349b088afde70c50084a82e961e0e3cd8ef9117f3c51575a7ad01b15e081c5ea6f769c23ea97360f0dc498c16e31d945aeaef674f7aa566f3e6dd070"
 )
 
 # ── header ────────────────────────────────────────────────────────────────────
@@ -68,23 +64,6 @@ valid_ipv4_address() {
     for octet in "$a" "$b" "$c" "$d"; do
         [[ "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
         (( 10#$octet <= 255 )) || return 1
-    done
-}
-
-validate_port_forwards() {
-    local mapping host_port guest_port
-    local -a mappings=()
-    local -A seen_host_ports=()
-    [[ -z "${1:-}" ]] && return 0
-    IFS=',' read -ra mappings <<< "$1"
-    for mapping in "${mappings[@]}"; do
-        [[ "$mapping" =~ ^([0-9]{1,5}):([0-9]{1,5})$ ]] || return 1
-        host_port=$((10#${BASH_REMATCH[1]}))
-        guest_port=$((10#${BASH_REMATCH[2]}))
-        (( host_port >= 23 && host_port <= 65535 && guest_port >= 1 && guest_port <= 65535 )) || return 1
-        [[ -z "${seen_host_ports[$host_port]:-}" ]] || return 1
-        seen_host_ports[$host_port]=1
-        if [[ "${SSH_PORT:-}" =~ ^[0-9]{1,5}$ ]] && (( host_port == 10#$SSH_PORT )); then return 1; fi
     done
 }
 
@@ -274,12 +253,6 @@ finally:
         if resource_fd is not None:
             os.close(resource_fd)
 PY
-}
-
-qemu_supports_virgl_gpu() {
-    local device_list
-    device_list=$(qemu-system-x86_64 -device help 2>&1 || true)
-    [[ "$device_list" == *"virtio-gpu-gl-pci"* ]]
 }
 
 find_ovmf_pair() {
@@ -473,13 +446,13 @@ image_virtual_size_bytes() {
 }
 
 # ── lock check ────────────────────────────────────────────────────────────────
-# Enumerate only QEMU processes launched by this script, then compare NUL-delimited argv exactly.
+# Enumerate QEMU executables, then match NUL-delimited argv to the VM name and disk.
 qemu_pid_is_binary() {
-    local pid=$1 actual expected
-    expected=$(command -v qemu-system-x86_64 2>/dev/null) || return 1
-    actual=$(readlink -f -- "/proc/$pid/exe" 2>/dev/null) || return 1
-    expected=$(readlink -f -- "$expected" 2>/dev/null) || return 1
-    [[ -n "$actual" && "$actual" == "$expected" ]]
+    local pid=$1 actual
+    actual=$(readlink -- "/proc/$pid/exe" 2>/dev/null) || return 1
+    actual=${actual% (deleted)}
+    # The executable may be the previous package version after an in-place QEMU upgrade.
+    [[ "${actual##*/}" == "qemu-system-x86_64" ]]
 }
 
 qemu_process_ids() {
@@ -574,6 +547,7 @@ check_image_lock() {
 # ── conf helpers ──────────────────────────────────────────────────────────────
 config_key_allowed() {
     case "$1" in
+        # Accept obsolete fields only so old config files remain readable.
         VM_NAME|OS_TYPE|CODENAME|IMG_URL|HOSTNAME|USERNAME|DISK_SIZE|MEMORY|CPUS|SSH_PORT|GUI_MODE|PORT_FORWARDS|IMG_FILE|SEED_FILE|CREATED|ACCEL|CPU_MODEL|FIRMWARE|UEFI_VARS_FILE)
             return 0 ;;
         *) return 1 ;;
@@ -646,7 +620,7 @@ load_vm_config() {
     fi
 
     unset VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME PASSWORD \
-          DISK_SIZE MEMORY CPUS SSH_PORT GUI_MODE PORT_FORWARDS \
+          DISK_SIZE MEMORY CPUS SSH_PORT \
           IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -z "$line" ]] && continue
@@ -661,6 +635,9 @@ load_vm_config() {
             return 1
         fi
         seen[$key]=1
+        if [[ "$key" == GUI_MODE || "$key" == PORT_FORWARDS ]]; then
+            continue
+        fi
         if [[ "$is_v2" == "true" ]]; then
             [[ "$encoded" =~ ^[A-Za-z0-9+/]*={0,2}$ ]] || { print_status "ERROR" "Malformed VM config value."; return 1; }
             value=$(printf '%s' "$encoded" | base64 --decode 2>/dev/null) || { print_status "ERROR" "Cannot decode VM config value."; return 1; }
@@ -674,9 +651,6 @@ load_vm_config() {
     CPU_MODEL="${CPU_MODEL:-}"
     FIRMWARE="${FIRMWARE:-bios}"
     UEFI_VARS_FILE="${UEFI_VARS_FILE:-}"
-    PORT_FORWARDS="${PORT_FORWARDS:-}"
-    PORT_FORWARDS="${PORT_FORWARDS//[[:space:]]/}"
-    GUI_MODE="${GUI_MODE:-false}"
     PASSWORD=""
 
     [[ "${VM_NAME:-}" == "$vm_name" && "${IMG_URL:-}" == https://* ]] || { print_status "ERROR" "VM config identity or image URL is invalid."; return 1; }
@@ -687,8 +661,6 @@ load_vm_config() {
     validate_input "cpus" "${CPUS:-}" || return 1
     validate_input "port" "${SSH_PORT:-}" || return 1
     SSH_PORT=$((10#$SSH_PORT))
-    validate_port_forwards "$PORT_FORWARDS" || { print_status "ERROR" "Invalid port-forward config."; return 1; }
-    [[ "$GUI_MODE" == true || "$GUI_MODE" == false ]] || { print_status "ERROR" "Invalid GUI setting in VM config."; return 1; }
     [[ -z "$ACCEL" || "$ACCEL" == kvm || "$ACCEL" == tcg ]] || { print_status "ERROR" "Invalid accelerator in VM config."; return 1; }
     [[ -z "$CPU_MODEL" || "$CPU_MODEL" == host || "$CPU_MODEL" == max ]] || { print_status "ERROR" "Invalid CPU model in VM config."; return 1; }
     [[ "$FIRMWARE" == bios || "$FIRMWARE" == uefi ]] || { print_status "ERROR" "Invalid firmware in VM config."; return 1; }
@@ -704,7 +676,7 @@ load_vm_config() {
 
 save_vm_config() {
     local f="$VM_DIR/$VM_NAME.conf" tmp k encoded
-    local -a keys=(VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME DISK_SIZE MEMORY CPUS SSH_PORT GUI_MODE PORT_FORWARDS IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE)
+    local -a keys=(VM_NAME OS_TYPE CODENAME IMG_URL HOSTNAME USERNAME DISK_SIZE MEMORY CPUS SSH_PORT IMG_FILE SEED_FILE CREATED ACCEL CPU_MODEL FIRMWARE UEFI_VARS_FILE)
     mkdir -p -- "$VM_DIR" || { print_status "ERROR" "Cannot create VM config directory: $VM_DIR"; return 1; }
     tmp=$(mktemp "$VM_DIR/.$VM_NAME.conf.XXXXXX") || { print_status "ERROR" "Cannot create temporary VM config file."; return 1; }
     if ! chmod 600 -- "$tmp" || ! printf 'FORMAT=base64-v1\n' > "$tmp"; then
@@ -835,10 +807,9 @@ port_listening() {
     grep -qE "[:.]${port}[[:space:]]" <<<"$out"
 }
 
-# is this host port used by a listener, another VM's SSH port, or its forwards?
+# is this host port used by a listener or another VM's SSH port?
 host_port_taken() {
-    local port=$1 self=${2:-} f other configured_port configured_forwards mapping configured_host
-    local -a mappings=()
+    local port=$1 self=${2:-} f other configured_port
     if port_listening "$port"; then return 0; fi
     for f in "$VM_DIR"/*.conf; do
         [[ -f "$f" ]] || continue
@@ -846,32 +817,11 @@ host_port_taken() {
         [[ "$other" == "$self" ]] && continue
         configured_port=$(get_config_field "$f" SSH_PORT 2>/dev/null || true)
         if [[ "$configured_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$configured_port == 10#$port )); then return 0; fi
-        configured_forwards=$(get_config_field "$f" PORT_FORWARDS 2>/dev/null || true)
-        IFS=',' read -ra mappings <<< "$configured_forwards"
-        for mapping in "${mappings[@]}"; do
-            [[ "$mapping" =~ ^([0-9]{1,5}):[0-9]{1,5}$ ]] || continue
-            configured_host=$((10#${BASH_REMATCH[1]}))
-            (( configured_host == port )) && return 0
-        done
     done
     return 1
 }
 
 ssh_port_taken() { host_port_taken "$@"; }
-
-port_forwards_taken() {
-    local forwards=$1 self=${2:-} mapping host_port
-    [[ -z "$forwards" ]] && return 1
-    local -a mappings=()
-    IFS=',' read -ra mappings <<< "$forwards"
-    for mapping in "${mappings[@]}"; do
-        [[ "$mapping" =~ ^([0-9]{1,5}):[0-9]{1,5}$ ]] || return 1
-        host_port=$((10#${BASH_REMATCH[1]}))
-        if [[ "${SSH_PORT:-}" =~ ^[0-9]{1,5}$ ]] && (( host_port == 10#$SSH_PORT )); then return 0; fi
-        host_port_taken "$host_port" "$self" && return 0
-    done
-    return 1
-}
 
 # pick a VM interactively → sets global SELECTED_VM (no subshell, prompts stay visible)
 SELECTED_VM=""
@@ -924,8 +874,6 @@ show_vm_info() {
     echo "🧠 Memory:        ${MEMORY} MB"
     echo "⚡ CPUs:          $CPUS"
     echo "💾 Disk:          $DISK_SIZE"
-    echo "🖥️  GUI Mode:      $GUI_MODE"
-    echo "🌐 Port Forwards: ${PORT_FORWARDS:-None}"
     echo "⚡ Accel:         ${ACCEL:-auto-detect}"
     echo "🧠 CPU Model:     ${CPU_MODEL:-auto-detect}"
     echo "🧩 Firmware:     ${FIRMWARE:-bios}"
@@ -999,11 +947,10 @@ build_seed_image() {
 }
 
 create_seed_iso() {
-    local tmpd ud md seed_tmp password_hash password_input=${PASSWORD:-} login_shell=/bin/bash
+    local tmpd ud md seed_tmp password_hash password_input=${PASSWORD:-}
     unset PASSWORD
     PASSWORD=""
     [[ -n "$password_input" ]] || { print_status "ERROR" "Password cannot be empty."; return 1; }
-    [[ "${OS_TYPE:-}" == "alpine" ]] && login_shell=/bin/ash
     tmpd=$(mktemp -d "$VM_DIR/.seed.XXXXXX") || return 1
     chmod 700 -- "$tmpd"
     ud="$tmpd/user-data"
@@ -1023,10 +970,13 @@ create_seed_iso() {
 hostname: $HOSTNAME
 ssh_pwauth: true
 disable_root: true
+packages:
+  - sudo
 users:
   - name: $USERNAME
-    sudo: "ALL=(ALL) ALL"
-    shell: $login_shell
+    groups: [sudo]
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    shell: /bin/bash
     lock_passwd: false
     passwd: '$password_hash'
 chpasswd:
@@ -1140,21 +1090,21 @@ create_new_vm() {
     # The non-empty password is used only for the cloud-init seed and is never saved.
     prompt_vm_password "$(print_status "INPUT" "🔑 Enter password (cannot be empty): ")" || return 1
 
-        while true; do
-            read -rp "$(print_status "INPUT" "💾 Disk size (default: 20G): ")" DISK_SIZE
-            DISK_SIZE="${DISK_SIZE:-20G}"
-            validate_input "size" "$DISK_SIZE" && break
-        done
-        while true; do
-            read -rp "$(print_status "INPUT" "🧠 Memory in MB (default: 2048): ")" MEMORY
-            MEMORY="${MEMORY:-2048}"
-            validate_input "number" "$MEMORY" && break
-        done
-        while true; do
-            read -rp "$(print_status "INPUT" "⚡ Number of CPUs (default: 2): ")" CPUS
-            CPUS="${CPUS:-2}"
-            validate_input "cpus" "$CPUS" && break
-        done
+    while true; do
+        read -rp "$(print_status "INPUT" "💾 Disk size (default: 20G): ")" DISK_SIZE
+        DISK_SIZE="${DISK_SIZE:-20G}"
+        validate_input "size" "$DISK_SIZE" && break
+    done
+    while true; do
+        read -rp "$(print_status "INPUT" "🧠 Memory in MB (default: 2048): ")" MEMORY
+        MEMORY="${MEMORY:-2048}"
+        validate_input "number" "$MEMORY" && break
+    done
+    while true; do
+        read -rp "$(print_status "INPUT" "⚡ Number of CPUs (default: 2): ")" CPUS
+        CPUS="${CPUS:-2}"
+        validate_input "cpus" "$CPUS" && break
+    done
 
     # SSH port
     while true; do
@@ -1167,31 +1117,6 @@ create_new_vm() {
             continue
         fi
         break
-    done
-
-    # GUI
-    local gui_input
-    while true; do
-        read -rp "$(print_status "INPUT" "🖥️  Enable GUI mode? (y/n, default: n): ")" gui_input
-        gui_input="${gui_input:-n}"
-        if [[ "$gui_input" =~ ^[Yy]$ ]]; then GUI_MODE=true; break
-        elif [[ "$gui_input" =~ ^[Nn]$ ]]; then GUI_MODE=false; break
-        fi
-        print_status "ERROR" "❌ Please answer y or n"
-    done
-
-    # extra port forwards
-    while true; do
-        read -rp "$(print_status "INPUT" "🌐 Additional port forwards (e.g., 8080:80,8443:443 — Enter for none): ")" PORT_FORWARDS
-        PORT_FORWARDS=${PORT_FORWARDS//[[:space:]]/}
-        if validate_port_forwards "$PORT_FORWARDS"; then
-            if port_forwards_taken "$PORT_FORWARDS" "$VM_NAME"; then
-                print_status "ERROR" "At least one forwarded host port conflicts with the SSH port, another VM, or a listening service."
-                continue
-            fi
-            break
-        fi
-        print_status "ERROR" "Use host:guest mappings with valid ports, separated by commas."
     done
 
     select_accelerator
@@ -1387,8 +1312,8 @@ start_vm() {
         fi
     fi
 
-    if ssh_port_taken "$SSH_PORT" "$vm_name" || port_forwards_taken "$PORT_FORWARDS" "$vm_name"; then
-        print_status "ERROR" "A configured SSH or forwarded host port is in use; resolve the conflict before starting this VM."
+    if ssh_port_taken "$SSH_PORT" "$vm_name"; then
+        print_status "ERROR" "The configured SSH port is in use; resolve the conflict before starting this VM."
         return 1
     fi
 
@@ -1514,48 +1439,18 @@ start_vm() {
     # Let OVMF discover the cloud image's EFI fallback loader itself; BIOS uses QEMU's disk order.
     [[ "$FIRMWARE" == "bios" ]] && qemu_cmd+=( -boot order=c )
 
-    # network — one virtio NIC, all port forwards on the same user netdev
+    # Keep only SSH access; configurable extra port forwards are unsupported.
     local hostfwd="hostfwd=tcp:${BIND_ADDR}:${SSH_PORT}-:22"
-    if [[ -n "${PORT_FORWARDS:-}" ]]; then
-        local -a fwds
-        local fwd hport gport
-        IFS=',' read -ra fwds <<< "${PORT_FORWARDS// /}"
-        for fwd in "${fwds[@]}"; do
-            [[ -z "$fwd" ]] && continue
-            IFS=':' read -r hport gport <<< "$fwd"
-            if [[ "$hport" =~ ^[0-9]+$ && "$gport" =~ ^[0-9]+$ ]]; then
-                hostfwd+=",hostfwd=tcp:${BIND_ADDR}:${hport}-:${gport}"
-            else
-                print_status "WARN" "⚠️  Ignoring invalid port forward '$fwd' (expected host:guest)"
-            fi
-        done
-    fi
     qemu_cmd+=(
         -device "virtio-net-pci,netdev=net0"
         -netdev "user,id=net0,${hostfwd}"
     )
 
-    # Display/GPU: the GL backend is the QEMU VirGL 3D variant of virtio-gpu-pci.
-    local gpu3d_enabled=false
-    if [[ "${GUI_MODE:-false}" == "true" && -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-        print_status "WARN" "⚠️  GUI mode needs a graphical session (DISPLAY not set) — using console instead"
-    fi
+    # Always use a headless display with the 2D virtio GPU.
     local serial_log="$VM_DIR/$vm_name.serial.log"
     [[ ! -L "$serial_log" ]] || { print_status "ERROR" "Serial log path must not be a symlink: $serial_log"; return 1; }
-    if [[ "${GUI_MODE:-false}" == "true" && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-        if qemu_supports_virgl_gpu; then
-            qemu_cmd+=( -vga none -device virtio-gpu-gl-pci -display gtk,gl=on )
-            gpu3d_enabled=true
-            print_status "INFO" "🖥️  GUI mode with virtio-gpu-gl-pci (VirGL 3D acceleration)"
-            print_status "WARN" "Use VirGL 3D only with trusted guest images; it shares access to the host GPU."
-        else
-            qemu_cmd+=( -vga none -device virtio-gpu-pci -display gtk )
-            print_status "WARN" "QEMU lacks virtio-gpu-gl-pci — using virtio-gpu-pci without 3D acceleration"
-        fi
-    else
-        qemu_cmd+=( -vga none -device virtio-gpu-pci -display none -serial "file:$VM_DIR/$vm_name.serial.log" )
-        print_status "INFO" "📟 Headless mode — guest serial output is saved to $VM_DIR/$vm_name.serial.log"
-    fi
+    qemu_cmd+=( -vga none -device virtio-gpu-pci -display none -serial "file:$serial_log" )
+    print_status "INFO" "📟 Headless mode — guest serial output is saved to $serial_log"
 
     # shared extras
     qemu_cmd+=(
@@ -1588,21 +1483,6 @@ start_vm() {
     fi
     local rc=0
     launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
-    if (( rc != 0 )) && $gpu3d_enabled; then
-        print_status "WARN" "VirGL/OpenGL startup failed — retrying with the 2D virtio-gpu-pci device"
-        local -a gpu_fallback_cmd=()
-        local gpu_arg
-        for gpu_arg in "${qemu_cmd[@]}"; do
-            [[ "$gpu_arg" == "virtio-gpu-gl-pci" ]] && gpu_arg="virtio-gpu-pci"
-            [[ "$gpu_arg" == "gtk,gl=on" ]] && gpu_arg="gtk"
-            gpu_fallback_cmd+=( "$gpu_arg" )
-        done
-        qemu_cmd=( "${gpu_fallback_cmd[@]}" )
-        gpu3d_enabled=false
-        rm -f "$(monitor_sock "$vm_name")"
-        rc=0
-        launch_qemu_detached "$use_cpulimit" "$cpu_limit" "${qemu_cmd[@]}" || rc=$?
-    fi
     if (( rc != 0 )) && [[ "$accel" == "kvm" ]]; then
         print_status "WARN" "⚠️  QEMU failed to start with KVM — retrying with TCG (software emulation)"
         local -a tcg_cmd=()
@@ -1685,8 +1565,6 @@ edit_vm_config() {
         echo "  4) SSH port        ($SSH_PORT)"
         echo "  5) Memory (MB)     ($MEMORY)"
         echo "  6) CPUs            ($CPUS)"
-        echo "  7) GUI mode        ($GUI_MODE)"
-        echo "  8) Port forwards   (${PORT_FORWARDS:-none})"
         echo "  0) Back"
         read -rp "$(print_status "INPUT" "🎯 Choose: ")" choice
 
@@ -1722,7 +1600,7 @@ edit_vm_config() {
                 read -rp "$(print_status "INPUT" "🔌 New SSH port: ")" new
                 if validate_input "port" "$new"; then
                     new=$((10#$new))
-                    if [[ "$new" != "$SSH_PORT" ]] && { ssh_port_taken "$new" "$vm_name" || [[ ",$PORT_FORWARDS," == *",$new:"* ]]; }; then
+                    if [[ "$new" != "$SSH_PORT" ]] && ssh_port_taken "$new" "$vm_name"; then
                         print_status "ERROR" "🚫 Port $new is already in use (listener or another VM)"
                     else
                         SSH_PORT="$new"; save_vm_config
@@ -1734,21 +1612,6 @@ edit_vm_config() {
             6)
                 read -rp "$(print_status "INPUT" "⚡ New CPU count: ")" new
                 if validate_input "cpus" "$new"; then CPUS="$new"; save_vm_config; fi ;;
-            7)
-                if [[ "$GUI_MODE" == "true" ]]; then GUI_MODE=false; else GUI_MODE=true; fi
-                save_vm_config ;;
-            8)
-                read -rp "$(print_status "INPUT" "🌐 Port forwards (e.g. 8080:80,8443:443 — empty to clear): ")" new
-                new=${new//[[:space:]]/}
-                if validate_port_forwards "$new"; then
-                    if port_forwards_taken "$new" "$vm_name"; then
-                        print_status "ERROR" "A forwarded host port conflicts with the SSH port, another VM, or a listening service."
-                    else
-                        PORT_FORWARDS="$new"; save_vm_config
-                    fi
-                else
-                    print_status "ERROR" "Invalid port-forward mapping."
-                fi ;;
             0) break ;;
             *) print_status "ERROR" "❌ Invalid choice" ;;
         esac
@@ -1796,6 +1659,7 @@ resize_vm_disk() {
 # ── delete VM ─────────────────────────────────────────────────────────────────
 delete_vm() {
     local vm_name=$1
+    local pid
     load_vm_config "$vm_name" || return 1
 
     print_status "WARN" "🗑️  This permanently deletes VM '$vm_name' (disk, seed, config)"
@@ -1809,7 +1673,19 @@ delete_vm() {
     if is_vm_running "$vm_name"; then
         stop_vm "$vm_name" || return 1
     fi
-    rm -f "$IMG_FILE" "${IMG_FILE}.lock" "$SEED_FILE" "${UEFI_VARS_FILE:-}" \
+    # Image matching also catches a QEMU process that survived a binary upgrade or
+    # lost its monitor socket; its listeners disappear when the process exits.
+    while IFS= read -r pid; do
+        if ! terminate_pid "$pid" 5; then
+            print_status "ERROR" "Could not stop QEMU process $pid using this VM disk; refusing to delete its files."
+            return 1
+        fi
+    done < <(image_qemu_pids "$IMG_FILE")
+    if [[ -n "$(image_qemu_pids "$IMG_FILE")" ]]; then
+        print_status "ERROR" "A QEMU process still uses this VM disk; refusing to delete VM files."
+        return 1
+    fi
+    rm -f -- "$IMG_FILE" "${IMG_FILE}.lock" "$SEED_FILE" "${UEFI_VARS_FILE:-}" \
         "$VM_DIR/$vm_name.qemu.log" "$VM_DIR/$vm_name.serial.log" \
         "$(monitor_sock "$vm_name")" "$VM_DIR/$vm_name.conf"
     print_status "SUCCESS" "✅ VM '$vm_name' deleted"

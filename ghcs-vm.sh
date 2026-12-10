@@ -480,8 +480,6 @@ create_ghcs_vm() {
     DISK_SIZE=$GHCS_VM_DISK_SIZE
     MEMORY=$GHCS_VM_MEMORY_MB
     CPUS=$GHCS_VM_CPUS
-    GUI_MODE=false
-    PORT_FORWARDS=""
     choose_ssh_port || return 1
     ACCEL=kvm
     CPU_MODEL=host
@@ -582,6 +580,10 @@ ghcs_main() {
         vm_name=$VM_NAME
     elif (( ${#vms[@]} == 1 )); then
         vm_name=${vms[0]}
+        if [[ "$vm_name" != ghcs-vm ]]; then
+            print_status "ERROR" "The only VM config is '$vm_name', not 'ghcs-vm'; refusing to modify or start it."
+            return 1
+        fi
         if prepare_existing_vm "$vm_name"; then
             :
         else
