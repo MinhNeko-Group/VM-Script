@@ -1605,7 +1605,9 @@ start_vm() {
     )
 
     # VNC serves the guest display on loopback only; serial I/O stays on its private Unix socket.
-    qemu_cmd+=( -vga none -device virtio-gpu-pci -device usb-tablet \
+    # Create an explicit USB bus before attaching the tablet (pc/q35 may not provide one by default).
+    qemu_cmd+=( -vga none -device virtio-gpu-pci -device qemu-xhci,id=xhci \
+        -device usb-tablet,bus=xhci.0 \
         -display "vnc=127.0.0.1:${vnc_display},password=on" )
 
     # shared extras
