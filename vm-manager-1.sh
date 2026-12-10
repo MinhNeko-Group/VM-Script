@@ -149,7 +149,7 @@ check_dependencies() {
     if ! $seed_ok; then missing+=("cloud-localds"); fi
     # graceful shutdown talks to the QEMU monitor through socat or python3
     if ! command -v socat >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
-        print_status "WARN" "Neither socat nor python3 found — 'Stop' will hard-kill QEMU instead of ACPI shutdown"
+        print_status "WARN" "Neither socat nor python3 found — ACPI shutdown and guest console are unavailable (Stop will hard-kill QEMU)"
     fi
     if (( ${#missing[@]} == 0 )); then return 0; fi
 
@@ -752,6 +752,7 @@ wait_vm_exit() {
 }
 
 monitor_sock() { echo "$VM_DIR/$1.mon"; }
+guest_console_sock() { echo "$VM_DIR/$1.serial.sock"; }
 
 # send one human-monitor command to the VM (socat, else python3)
 send_monitor_cmd() {
@@ -792,6 +793,7 @@ kill_vm_process() {
         print_status "ERROR" "VM '$vm_name' is still running; refusing to continue."
         return 1
     fi
+    rm -f -- "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")"
 }
 
 port_listening() {
@@ -985,6 +987,8 @@ chpasswd:
     - name: $USERNAME
       password: '$password_hash'
       type: hash
+runcmd:
+  - [systemctl, enable, --now, "serial-getty@ttyS0.service"]
 EOF
 
     cat > "$md" <<EOF
@@ -1215,15 +1219,74 @@ stop_vm() {
     if send_monitor_cmd "$(monitor_sock "$vm_name")" "system_powerdown"; then
         print_status "INFO" "⏻  Sent ACPI shutdown — waiting up to 30s for the guest to power off..."
         if wait_vm_exit "$vm_name" 30; then
-            rm -f "$(monitor_sock "$vm_name")"
+            rm -f -- "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")"
             print_status "SUCCESS" "✅ VM $vm_name shut down cleanly"
             return 0
         fi
         print_status "WARN" "⚠️  Guest did not power off in time — forcing stop"
     fi
     kill_vm_process "$vm_name" || return 1
-    rm -f "$(monitor_sock "$vm_name")"
+    rm -f -- "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")"
     print_status "SUCCESS" "✅ VM $vm_name stopped"
+}
+
+open_guest_console() {
+    local vm_name=$1 console_socket rc=0
+    load_vm_config "$vm_name" || return 1
+    if ! is_vm_running "$vm_name"; then
+        print_status "ERROR" "VM '$vm_name' is not running; start it before opening the guest console."
+        return 1
+    fi
+    console_socket=$(guest_console_sock "$vm_name")
+    if [[ ! -S "$console_socket" || -L "$console_socket" ]]; then
+        print_status "ERROR" "Guest serial console socket is unavailable. Stop and start this VM with the updated manager first."
+        return 1
+    fi
+
+    print_status "INFO" "Connected to '$vm_name' guest serial console. Press Ctrl+] to disconnect; the VM will keep running."
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import os, select, socket, sys, termios, tty
+
+path = sys.argv[1]
+conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    conn.connect(path)
+except OSError as exc:
+    print(f"Cannot connect to guest console: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+stdin_fd = sys.stdin.fileno()
+saved = None
+try:
+    if os.isatty(stdin_fd):
+        saved = termios.tcgetattr(stdin_fd)
+        tty.setraw(stdin_fd)
+    while True:
+        readable, _, _ = select.select([stdin_fd, conn], [], [])
+        if stdin_fd in readable:
+            data = os.read(stdin_fd, 4096)
+            if not data or b"\x1d" in data:
+                break
+            conn.sendall(data)
+        if conn in readable:
+            data = conn.recv(4096)
+            if not data:
+                break
+            os.write(sys.stdout.fileno(), data)
+finally:
+    if saved is not None:
+        termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved)
+    conn.close()
+' "$console_socket" || rc=$?
+    elif command -v socat >/dev/null 2>&1; then
+        socat -,rawer,escape=0x1d "UNIX-CONNECT:$console_socket" || rc=$?
+    else
+        print_status "ERROR" "Opening the guest console requires python3 or socat."
+        return 1
+    fi
+    (( rc == 0 )) || return "$rc"
+    print_status "INFO" "Console disconnected; VM '$vm_name' is still running."
 }
 
 LAUNCHED_RUNNER_PID=""
@@ -1250,10 +1313,12 @@ launch_qemu_detached() {
     runner_pid=$!
     LAUNCHED_RUNNER_PID=$runner_pid
 
-    # Wait for both a live QEMU process using this disk and its control socket.
+    # Wait for the QEMU process, monitor socket and guest console socket.
     # A detached VM must not be reported as started when QEMU rejected its options.
     while (( elapsed < 20 )); do
-        if [[ -S "$(monitor_sock "$VM_NAME")" ]] && [[ -n "$(image_qemu_pids "$IMG_FILE")" ]]; then
+        if [[ -S "$(monitor_sock "$VM_NAME")" ]] \
+           && [[ -S "$(guest_console_sock "$VM_NAME")" ]] \
+           && [[ -n "$(image_qemu_pids "$IMG_FILE")" ]]; then
             print_status "SUCCESS" "QEMU is running in the background. Closing this terminal will not stop the VM."
             print_status "INFO" "QEMU log: $log_file"
             return 0
@@ -1267,7 +1332,7 @@ launch_qemu_detached() {
 
     while IFS= read -r pid; do terminate_pid "$pid" 3 || true; done < <(image_qemu_pids "$IMG_FILE")
     terminate_pid "$runner_pid" 2>/dev/null || true
-    rm -f -- "$(monitor_sock "$VM_NAME")"
+    rm -f -- "$(monitor_sock "$VM_NAME")" "$(guest_console_sock "$VM_NAME")"
     print_status "ERROR" "QEMU did not become ready; recent log output follows:"
     tail -n 20 -- "$log_file" 2>/dev/null || true
     return 1
@@ -1330,6 +1395,8 @@ start_vm() {
 
     # Prefer KVM whenever it is available, even if this VM previously used TCG.
     local accel cpu_model disk_cache aio_mode tcg_threads="${QEMU_TCG_THREADS:-multi}"
+    local console_socket
+    console_socket=$(guest_console_sock "$vm_name")
     if [[ "$tcg_threads" != "multi" && "$tcg_threads" != "single" ]]; then
         print_status "WARN" "QEMU_TCG_THREADS must be multi or single; using multi by default."
         tcg_threads=multi
@@ -1412,6 +1479,8 @@ start_vm() {
         -machine "type=${machine_type},hpet=off"
         -cpu "$cpu_model"
         -monitor "unix:$(monitor_sock "$vm_name"),server,nowait"
+        -chardev "socket,id=serial0,path=${console_socket},server=on,wait=off"
+        -serial chardev:serial0
     )
 
     if [[ "$accel" == "kvm" ]]; then
@@ -1446,8 +1515,8 @@ start_vm() {
         -netdev "user,id=net0,${hostfwd}"
     )
 
-    # Keep guest video and serial output off the terminal; control stays on the Unix monitor socket.
-    qemu_cmd+=( -vga none -device virtio-gpu-pci -display none -serial null )
+    # Keep guest video off the terminal; serial I/O stays on a private Unix socket.
+    qemu_cmd+=( -vga none -device virtio-gpu-pci -display none )
 
     # shared extras
     qemu_cmd+=(
@@ -1468,7 +1537,9 @@ start_vm() {
     echo
 
     # fire
-    rm -f "$(monitor_sock "$vm_name")"
+    [[ ! -L "$console_socket" ]] || { print_status "ERROR" "Guest console socket path must not be a symlink."; return 1; }
+    [[ ! -d "$console_socket" ]] || { print_status "ERROR" "Guest console socket path is a directory."; return 1; }
+    rm -f -- "$(monitor_sock "$vm_name")" "$console_socket"
     local use_cpulimit=false cpu_limit=0
     if [[ "$accel" == "kvm" ]]; then
         use_cpulimit=true
@@ -1684,7 +1755,7 @@ delete_vm() {
     fi
     rm -f -- "$IMG_FILE" "${IMG_FILE}.lock" "$SEED_FILE" "${UEFI_VARS_FILE:-}" \
         "$VM_DIR/$vm_name.qemu.log" "$VM_DIR/$vm_name.serial.log" \
-        "$(monitor_sock "$vm_name")" "$VM_DIR/$vm_name.conf"
+        "$(monitor_sock "$vm_name")" "$(guest_console_sock "$vm_name")" "$VM_DIR/$vm_name.conf"
     print_status "SUCCESS" "✅ VM '$vm_name' deleted"
 }
 
@@ -1746,6 +1817,7 @@ main_menu() {
             echo "  5) ✏️  Edit VM configuration"
             echo "  6) 🗑️  Delete a VM"
             echo "  7) 📈 Show VM performance"
+            echo "  8) 🖥️  Open guest console"
         fi
         echo "  0) 👋 Exit"
         echo
@@ -1761,6 +1833,7 @@ main_menu() {
             5) if (( ${#vms[@]} > 0 )) && select_vm; then edit_vm_config "$SELECTED_VM" || true; pause; fi ;;
             6) if (( ${#vms[@]} > 0 )) && select_vm; then delete_vm "$SELECTED_VM" || true; pause; fi ;;
             7) if (( ${#vms[@]} > 0 )) && select_vm; then show_vm_performance "$SELECTED_VM" || true; pause; fi ;;
+            8) if (( ${#vms[@]} > 0 )) && select_vm; then open_guest_console "$SELECTED_VM" || true; fi ;;
             0) print_status "INFO" "👋 Goodbye!"; exit 0 ;;
             *) print_status "ERROR" "❌ Invalid option"; sleep 1 ;;
         esac
