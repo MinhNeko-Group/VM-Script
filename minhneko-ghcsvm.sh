@@ -9,7 +9,8 @@
 #   1. apt update + cài package cần thiết (qemu-kvm, cpulimit, python3-pip, ...)
 #   2. Mount ổ >500GB vào /mnt (nếu /mnt chưa được mount)
 #   3. Chọn OS (Ubuntu 22.04 / 24.04), tải image về /mnt/disk.img (định dạng QCOW2),
-#      dùng qemu-img convert QCOW2 -> Raw rồi thay thế /mnt/disk.img, resize lên 450GB
+#      dùng qemu-img convert QCOW2 -> Raw (định dạng Raw dùng đuôi .img) rồi thay
+#      thế /mnt/disk.img, resize lên 450GB
 #   4. Cài OVMF và copy firmware vào /mnt
 #   5. Chọn cấu hình VM: 1) 2vCPU|7GB|450GB  2) 4vCPU|15GB|450GB
 #   6. Tối ưu RAM trên GHCS (best-effort, không làm dừng script nếu lỗi)
@@ -78,6 +79,15 @@
 #     (NOVNC_BIND=0.0.0.0 nếu cần mở ra ngoài, sẽ có cảnh báo vì noVNC không có xác
 #     thực), giải nén noVNC bằng --no-same-owner --no-same-permissions, pip fallback
 #     chỉ cài --user thay vì --break-system-packages
+#   - Quy tắc tên file: định dạng Raw dùng đuôi .img nên file sau convert vẫn là
+#     disk.img (convert ra file tạm rồi mv thay thế, kiểm tra đúng đuôi .img +
+#     đúng định dạng Raw thật trước khi thay thế; file tạm disk.raw.tmp bị dọn
+#     ở trap, không bao giờ tồn tại cùng lúc với disk.img hoàn chỉnh)
+#   - Sửa lỗi logic/bảo mật: download_image ghi .disk-source-url bằng sudo khi
+#     cần (tránh lỗi quyền làm mất dấu vết resume), convert xong đặt quyền 600
+#     cho disk.img, wget/curl tải image kiểm tra https + mã thoát rõ ràng,
+#     resize không dùng qemu-img resize trên file Raw (chỉ truncate), noVNC
+#     kiểm tra tarball bằng tar -tzf trước khi giải nén, websockify log ghi 600
 #   - Thêm ổ đĩa NVMe vào lệnh QEMU: -drive file=...,format=raw,if=none,id=nvme0
 #     kèm -device nvme,drive=nvme0,serial=minhneko (VM_DISK_TYPE=virtio để quay lại
 #     virtio-blk); QEMU lỗi thì gợi ý thử lại bằng VM_DISK_TYPE=virtio
@@ -103,8 +113,8 @@ NOVNC_BIND="${NOVNC_BIND:-127.0.0.1}" # Địa chỉ websockify lắng nghe; m�
 DISK_SIZE_GB="${DISK_SIZE_GB:-450}" # Dung lượng disk VM sau khi resize
 VM_UUID="${VM_UUID:-e47ddb84-fb4d-46f9-b531-14bb15156336}"
 MNT="/mnt"                          # Mọi thứ đều bỏ vào /mnt
-DISK_IMG="$MNT/disk.img"            # File ổ đĩa duy nhất: khi tải về chứa QCOW2, sau convert sẽ là Raw
-DISK_RAW_TMP="$MNT/disk.raw.tmp"    # File Raw tạm khi convert (cùng thư mục /mnt để mv thay thế tức thì)
+DISK_IMG="$MNT/disk.img"            # File ổ đĩa duy nhất: tải về chứa QCOW2, sau convert là Raw (đuôi .img)
+DISK_RAW_TMP="$MNT/disk.raw.tmp"    # File Raw tạm khi convert (cùng /mnt để mv thay thế tức thì, dọn bởi trap)
 DISK_SOURCE_FILE="$MNT/.disk-source-url" # URL của image đã tải, tránh resume nhầm sang OS khác
 OVMF_CODE_DST="$MNT/OVMF_CODE.fd"
 OVMF_VARS_DST="$MNT/OVMF_VARS.fd"
@@ -141,6 +151,20 @@ if [ "$(id -u)" -ne 0 ]; then
     fi
     SUDO=(sudo)
 fi
+
+# Kiểm tra một file có phải Raw hoàn chỉnh theo đúng quy tắc tên file hay không:
+# định dạng Raw dùng đuôi .img nên file hợp lệ phải tên disk.img (đuôi .img) VÀ
+# ruột thật là raw (qemu-img) VÀ dung lượng > 1GB (tránh file Raw rỗng/dở dang).
+disk_img_is_complete_raw() {
+    local f="${1:-$DISK_IMG}"
+    case "$f" in
+        *.img) ;;
+        *) return 1 ;;
+    esac
+    [ -f "$f" ] && [ -s "$f" ] || return 1
+    [ "$(detect_image_format "$f")" = "raw" ] || return 1
+    [ "$(stat -c%s "$f" 2>/dev/null || echo 0)" -gt 1073741824 ]
+}
 
 # Kiểm tra tiến trình còn sống qua /proc (kill -0 báo sai với tiến trình của root
 # khi người chạy không phải root, ví dụ QEMU khởi động bằng sudo)
@@ -308,7 +332,7 @@ install_packages() {
 # vì cột MOUNTPOINT rỗng làm lệch cột của awk). Fallback về cách awk gốc nếu cần.
 find_large_unmounted_partition() {
     if command -v python3 >/dev/null 2>&1; then
-        lsblk -b -J -o NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE 2>/dev/null | python3 -c '
+        run_priv lsblk -b -J -o NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE 2>/dev/null | python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
@@ -386,9 +410,9 @@ mount_large_disk() {
     # Nếu tìm thấy cả ổ đĩa (disk) thì lấy partition đầu tiên bên trong nó.
     # Nếu tìm thấy thẳng partition thì dùng thẳng đó, không gắn thêm số "1".
     target_dev="/dev/$partition"
-    dev_type=$(lsblk -dn -o TYPE "/dev/$partition" 2>/dev/null || true)
+    dev_type=$(run_priv lsblk -dn -o TYPE "/dev/$partition" 2>/dev/null || true)
     if [ "$dev_type" = "disk" ]; then
-        child_part=$(lsblk -n -o NAME,TYPE "/dev/$partition" 2>/dev/null | awk '$2 == "part" {print $1; exit}')
+        child_part=$(run_priv lsblk -n -o NAME,TYPE "/dev/$partition" 2>/dev/null | awk '$2 == "part" {print $1; exit}')
         if [ -n "$child_part" ]; then
             target_dev="/dev/$child_part"
         fi
@@ -406,8 +430,8 @@ mount_large_disk() {
     echo "Phân vùng $target_dev đã được mount vào /mnt."
 }
 
-# Đảm bảo thư mục /mnt ghi/được đọc bởi user đang chạy QEMU (QEMU chạy bằng SUDO ở bước 7,
-# nhưng file tải/convert ở các bước trước có thể thuộc user khác -> chmod 777 để tránh lỗi quyền)
+# Đảm bảo /mnt ghi được bởi user chạy script mà vẫn an toàn: chown cho user đó
+# rồi chmod 700 (QEMU chạy bằng sudo/root vẫn đọc/ghi được nhờ quyền root)
 ensure_mnt_writable() {
     local owner="${SUDO_USER:-$(id -un)}"
     # Bảo mật: KHÔNG chmod 777 vô điều kiện. Chown /mnt cho user chạy script rồi
@@ -444,6 +468,11 @@ download_image() {
 
     echo "[3/8] Đang tải image về $dest ..."
     echo "      URL: $url"
+    # Bảo mật: chỉ tải từ https, tránh bị MITM chèn image giả qua http thuần
+    case "$url" in
+        https://*) ;;
+        *) echo "Lỗi bảo mật: chỉ cho phép tải image qua https (URL hiện tại: $url)"; return 1 ;;
+    esac
 
     if [ "$resume" != "1" ]; then
         rm -f "$dest" || true
@@ -489,8 +518,12 @@ download_image() {
         return 1
     fi
 
-    # Ghi lại URL nguồn để lần chạy sau không resume nhầm sang OS khác
-    printf '%s' "$url" >"$DISK_SOURCE_FILE" 2>/dev/null || true
+    # Ghi lại URL nguồn để lần chạy sau không resume nhầm sang OS khác.
+    # Dùng sudo khi cần: file có thể thuộc root từ lần chạy trước, ghi thường sẽ
+    # lỗi âm thầm làm mất dấu vết khiến lần sau resume nhầm OS.
+    if ! printf '%s' "$url" >"$DISK_SOURCE_FILE" 2>/dev/null; then
+        printf '%s' "$url" | "${SUDO[@]}" tee "$DISK_SOURCE_FILE" >/dev/null 2>&1 || true
+    fi
     return 0
 }
 
@@ -535,13 +568,21 @@ convert_disk_img() {
         rm -f "$DISK_RAW_TMP" || true
         return 1
     fi
+    # Quy tắc tên file: Raw dùng đuôi .img, file đích phải đúng tên disk.img
+    case "$DISK_IMG" in
+        *.img) ;;
+        *) echo "Lỗi: tên file Raw đích phải có đuôi .img (hiện tại: $DISK_IMG)."; return 1 ;;
+    esac
 
     "${SUDO[@]}" mv -f "$DISK_RAW_TMP" "$DISK_IMG"
     if [ $? -ne 0 ]; then
         echo "Lỗi khi thay thế $DISK_IMG bằng file Raw vừa convert ($DISK_RAW_TMP)."
         return 1
     fi
-    echo "[3/8] Convert hoàn tất: $DISK_IMG đã là Raw ($(du -h "$DISK_IMG" | cut -f1))"
+    # Bảo mật: ổ đĩa VM chứa toàn bộ dữ liệu guest -> chỉ owner đọc/ghi (600).
+    # QEMU chạy bằng sudo/root vẫn mở được nhờ quyền root.
+    "${SUDO[@]}" chmod 600 "$DISK_IMG" 2>/dev/null || true
+    echo "[3/8] Convert hoàn tất: $DISK_IMG đã là Raw (.img) ($(du -h "$DISK_IMG" | cut -f1))"
     return 0
 }
 
@@ -551,10 +592,7 @@ choose_and_download_os() {
     # FAST_RUN: disk.img đã là Raw hoàn chỉnh -> bỏ qua chọn OS, tải và convert,
     # chạy QEMU ngay. Muốn đổi OS: xoá disk.img rồi chạy lại, hoặc FAST_RUN=0.
     if [ "$FAST_RUN" = "1" ] && [ -f "$DISK_IMG" ] && [ -s "$DISK_IMG" ]; then
-        local _fmt="" _bytes=0
-        _fmt=$(detect_image_format "$DISK_IMG")
-        _bytes=$(stat -c%s "$DISK_IMG" 2>/dev/null || echo 0)
-        if [ "$_fmt" = "raw" ] && [ "$_bytes" -gt 1073741824 ]; then
+        if disk_img_is_complete_raw "$DISK_IMG"; then
             echo "[3/8] FAST_RUN: đã có $DISK_IMG (Raw hoàn chỉnh), bỏ qua chọn OS/tải/convert để chạy QEMU ngay."
             echo "      Muốn tải lại OS khác: xoá $DISK_IMG rồi chạy lại, hoặc FAST_RUN=0 bash minhneko-ghcsvm.sh"
             if [ -f "$MNT/disk.qcow2" ]; then
@@ -627,8 +665,8 @@ choose_and_download_os() {
         existing_format=$(detect_image_format "$DISK_IMG")
         existing_bytes=$(stat -c%s "$DISK_IMG" 2>/dev/null || echo 0)
 
-        # Đã là Raw hoàn chỉnh -> bỏ qua tải + convert (chạy lại script không mất thời gian)
-        if [ "$existing_format" = "raw" ] && [ "$existing_bytes" -gt 1073741824 ]; then
+        # Đã là Raw hoàn chỉnh (đúng đuôi .img + ruột Raw + >1GB) -> bỏ qua tải + convert
+        if disk_img_is_complete_raw "$DISK_IMG"; then
             prev_url=$(cat "$DISK_SOURCE_FILE" 2>/dev/null || true)
             if [ -n "$prev_url" ] && [ "$prev_url" != "$IMAGE_URL" ]; then
                 echo "[3/8] Cảnh báo: $DISK_IMG hiện tại thuộc về image khác với lựa chọn lần này."
@@ -687,14 +725,12 @@ resize_disk() {
             echo "      Vẫn mở rộng dạng sparse (chỉ tốn dung lượng khi VM ghi dữ liệu)."
         fi
         echo "[3/8] Đang resize disk lên ${DISK_SIZE_GB}GB..."
-        # qemu-img resize chỉ resize được image có metadata (qcow2); với raw thuần nó
-        # sẽ báo lỗi -> khi đó mới dùng truncate (truncate chỉ nới dài file khi tăng
-        # kích thước, không ghi đè dữ liệu đầu file). Kiểm tra lại kích thước sau resize.
-        if ! qemu-img resize "$DISK_IMG" "${DISK_SIZE_GB}G" 2>/dev/null; then
-            "${SUDO[@]}" truncate -s "${DISK_SIZE_GB}G" "$DISK_IMG" || {
-                echo "Lỗi khi resize $DISK_IMG lên ${DISK_SIZE_GB}GB."
-                exit 1
-            }
+        # File đích luôn là Raw (.img) ở bước này: qemu-img resize không dùng được
+        # cho raw thuần (sẽ lỗi) nên chỉ dùng truncate để nới dài file sparse.
+        # truncate chỉ tăng kích thước, không ghi đè dữ liệu đầu file.
+        if ! "${SUDO[@]}" truncate -s "${DISK_SIZE_GB}G" "$DISK_IMG"; then
+            echo "Lỗi khi resize $DISK_IMG lên ${DISK_SIZE_GB}GB."
+            exit 1
         fi
         new_size=$(stat -c%s "$DISK_IMG" 2>/dev/null || echo 0)
         if [ "$new_size" -lt "$target_size" ]; then
@@ -743,13 +779,13 @@ setup_ovmf() {
 
     if [ -n "$code_src" ] && [ -n "$vars_src" ]; then
         OVMF_MODE="split"
-        "${SUDO[@]}" cp -f "$code_src" "$OVMF_CODE_DST"
+        "${SUDO[@]}" install -m 0644 "$code_src" "$OVMF_CODE_DST"
         # VARS là nơi VM ghi biến EFI/boot order: chỉ copy lần đầu, các lần chạy sau
         # giữ nguyên file đã có để không reset trạng thái EFI của VM.
         if [ -f "$OVMF_VARS_DST" ] && [ -s "$OVMF_VARS_DST" ]; then
             echo "[4/8] Giữ nguyên $OVMF_VARS_DST hiện có (bảo toàn biến EFI/boot order)."
         else
-            "${SUDO[@]}" cp -f "$vars_src" "$OVMF_VARS_DST"
+            "${SUDO[@]}" install -m 0644 "$vars_src" "$OVMF_VARS_DST"
             echo "[4/8] OVMF (split): VARS=$vars_src -> $OVMF_VARS_DST"
         fi
         echo "[4/8] OVMF (split): CODE=$code_src -> $OVMF_CODE_DST"
@@ -759,7 +795,7 @@ setup_ovmf() {
         if [ -f "$OVMF_SINGLE_DST" ] && [ -s "$OVMF_SINGLE_DST" ]; then
             echo "[4/8] Giữ nguyên $OVMF_SINGLE_DST hiện có (bảo toàn biến EFI/boot order)."
         else
-            "${SUDO[@]}" cp -f "$single_src" "$OVMF_SINGLE_DST"
+            "${SUDO[@]}" install -m 0644 "$single_src" "$OVMF_SINGLE_DST"
             echo "[4/8] OVMF (single): $single_src -> $OVMF_SINGLE_DST"
         fi
     else
@@ -870,7 +906,7 @@ optimize_ram_ghcs() {
 # 7. Khởi chạy VM với KVM (Virtio GPU + card mạng virtio-net-pci)
 # =====================================================================
 stop_old_processes() {
-    local self_pid="$$" parent_pid="" old_pid="" pidfile=""
+    local self_pid="$$" parent_pid="" old_pid="" pidfile="" proc_comm="" proc_cmd="" expect_comm="" is_ours=0
     parent_pid=$(run_priv ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ' || true)
     for pidfile in "$QEMU_PIDFILE" "$NOVNC_PIDFILE" "$CPULIMIT_PIDFILE"; do
         [ -f "$pidfile" ] || continue
@@ -885,8 +921,26 @@ stop_old_processes() {
             rm -f "$pidfile" || true
             continue
         fi
-        if pid_alive "$old_pid"; then
-            echo "[*] Đang tắt tiến trình cũ PID $old_pid ($pidfile)..."
+        # PID có thể đã được tái sử dụng cho tiến trình khác sau khi VM cũ chết:
+        # chỉ kill khi tiến trình còn sống đúng là QEMU/websockify/cpulimit của
+        # script này (khớp tên trong /proc/<pid>/comm hoặc cmdline chứa minhneko).
+        proc_comm=$(run_priv ps -o comm= -p "$old_pid" 2>/dev/null | tr -d ' ' || true)
+        proc_cmd=$(run_priv ps -o args= -p "$old_pid" 2>/dev/null || true)
+        case "$pidfile" in
+            "$QEMU_PIDFILE") expect_comm="qemu-system-x86_64|kvm" ;;
+            "$NOVNC_PIDFILE") expect_comm="websockify|python3" ;;
+            "$CPULIMIT_PIDFILE") expect_comm="cpulimit" ;;
+            *) expect_comm="" ;;
+        esac
+        is_ours=0
+        if [ -n "$expect_comm" ] && printf '%s' "$proc_comm" | grep -Eq "^($expect_comm)$"; then
+            is_ours=1
+        fi
+        case "$proc_cmd" in
+            *minhneko-ghcsvm*|*"$DISK_IMG"*|*"cpulimit"*) is_ours=1 ;;
+        esac
+        if pid_alive "$old_pid" && [ "$is_ours" -eq 1 ]; then
+            echo "[*] Đang tắt tiến trình cũ PID $old_pid ($proc_comm, $pidfile)..."
             "${SUDO[@]}" kill "$old_pid" >/dev/null 2>&1 || true
             # Đợi tiến trình chết hẳn (tối đa ~5s) rồi mới kill -9 nếu còn sống
             for _ in $(seq 1 10); do
@@ -959,6 +1013,12 @@ ensure_port_free() {
     echo "[*] Port $port ($label) đang bị chiếm bởi PID:$pids Đang kill để giải phóng..."
     for pid in $pids; do
         comm=$(run_priv ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+        # Cảnh báo khi tiến trình giữ port không phải QEMU/websockify quen thuộc:
+        # vẫn kill theo đúng yêu cầu "bị chiếm thì kill" nhưng để người dùng thấy rõ.
+        case "$comm" in
+            qemu-system-x86_64|kvm|websockify|cpulimit|python*|node*) ;;
+            *) echo "[*]   Lưu ý: PID $pid là tiến trình lạ '$comm' (không phải QEMU/websockify), vẫn kill theo yêu cầu giải phóng port." ;;
+        esac
         echo "[*]   Kill PID $pid (${comm:-không rõ tên}, port $port, $label)..."
         "${SUDO[@]}" kill "$pid" >/dev/null 2>&1 || true
     done
@@ -1008,6 +1068,21 @@ start_vm() {
     ACCEL="kvm"
     CPU_MODEL="host,+topoext,hv_relaxed,hv_spinlocks=0x1fff,hv-vapic,hv-time,kvm=on"
     echo "[7/8] Chạy VM bằng KVM (accel=kvm, cpu=host)"
+
+    # Kiểm tra sớm: disk phải tồn tại, đúng đuôi .img và ruột Raw trước khi gọi QEMU
+    if [ ! -f "$DISK_IMG" ]; then
+        echo "Lỗi: không tìm thấy file ổ đĩa $DISK_IMG. Hãy chạy lại từ đầu (FAST_RUN=0) để tải/convert."
+        exit 1
+    fi
+    case "$DISK_IMG" in
+        *.img) ;;
+        *) echo "Lỗi: file ổ đĩa Raw phải có đuôi .img (hiện tại: $DISK_IMG)"; exit 1 ;;
+    esac
+    if [ "$(detect_image_format "$DISK_IMG")" != "raw" ]; then
+        echo "Lỗi: $DISK_IMG chưa phải Raw (định dạng: $(detect_image_format "$DISK_IMG" || echo không xác định))."
+        echo "     Hãy xoá file và chạy lại, hoặc FAST_RUN=0 để convert lại từ QCOW2."
+        exit 1
+    fi
 
     # Port nào bị chiếm thì kill tiến trình giữ port đó (tiến trình cũ đã tắt ở trên)
     ensure_port_free "$VNC_ACTUAL_PORT" "VNC"
@@ -1226,6 +1301,16 @@ start_novnc() {
             echo "Lỗi: tải noVNC thất bại. Kiểm tra mạng rồi chạy lại."
             exit 1
         fi
+        # Kiểm tra tarball đọc được và không chứa đường dẫn nguy hiểm (../, tuyệt đối)
+        # trước khi giải nén: chặn tarball độc cố ghi đè file hệ thống.
+        if ! tar -tzf "$tmp_tgz" >/dev/null 2>&1; then
+            echo "Lỗi: file tải về không phải tarball hợp lệ (có thể tải hỏng hoặc bị thay đổi)."
+            exit 1
+        fi
+        if tar -tzf "$tmp_tgz" 2>/dev/null | grep -Eq '^/|(^|/)\.\.(/|$)'; then
+            echo "Lỗi bảo mật: tarball noVNC chứa đường dẫn nguy hiểm (.. hoặc tuyệt đối), từ chối giải nén."
+            exit 1
+        fi
         # --no-same-owner/--no-same-permissions: tránh tarball lạ đặt setuid/owner nguy hiểm
         tar --no-same-owner --no-same-permissions -xzf "$tmp_tgz" -C "$tmp_extract" || {
             echo "Lỗi: giải nén noVNC thất bại."
@@ -1285,6 +1370,8 @@ start_novnc() {
     # Mặc định chỉ nghe 127.0.0.1 (NOVNC_BIND): GHCS forward port vẫn vào được
     # localhost, nhưng không lộ noVNC ra toàn bộ mạng. Đặt NOVNC_BIND=0.0.0.0
     # nếu cần truy cập từ máy khác (đã cảnh báo ở trên).
+    # Log noVNC có thể lộ thông tin phiên -> tạo file 600 trước khi ghi
+    "${SUDO[@]}" install -m 0600 /dev/null "$MNT/novnc.log" 2>/dev/null || true
     nohup "$WEBSOCKIFY_BIN" --web "$NOVNC_WEB_ROOT" "${NOVNC_BIND}:$NOVNC_PORT" "127.0.0.1:$VNC_ACTUAL_PORT" >"$MNT/novnc.log" 2>&1 &
     echo $! >"$NOVNC_PIDFILE"
     sleep 1
@@ -1323,7 +1410,7 @@ print_done() {
     echo "  HOÀN TẤT - VM ĐÃ ĐƯỢC KHỞI ĐỘNG"
     echo "=============================="
     echo "  Cấu hình VM : ${VM_VCPU}vCPU | ${VM_RAM} RAM | ${DISK_SIZE_GB}GB Disk ($DISK_IMG)"
-    echo "  Disk file   : $DISK_IMG (Raw, $VM_DISK_TYPE)"
+    echo "  Disk file   : $DISK_IMG (Raw .img, $VM_DISK_TYPE)"
     echo "  Ổ đĩa VM    : $VM_DISK_TYPE (VM_DISK_TYPE=nvme|virtio để đổi)"
     echo "  noVNC bind  : $NOVNC_BIND:$NOVNC_PORT (127.0.0.1 = chỉ localhost, NOVNC_BIND=0.0.0.0 để mở ra ngoài)"
     echo "  noVNC       : http://localhost:$NOVNC_PORT/vnc.html   (mở port $NOVNC_PORT trên GHCS nếu cần) - bản $NOVNC_VERSION"
