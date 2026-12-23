@@ -8,8 +8,8 @@
 # Luồng chạy:
 #   1. apt update + cài package cần thiết (qemu-kvm, cpulimit, python3-pip, ...)
 #   2. Mount ổ >500GB vào /mnt (nếu /mnt chưa được mount)
-#   3. Chọn OS (Ubuntu 22.04 / 24.04), tải image về /mnt, chuyển QCOW2 -> Raw (disk.img),
-#      resize disk lên 450GB
+#   3. Chọn OS (Ubuntu 22.04 / 24.04), tải image về /mnt/disk.img (định dạng QCOW2),
+#      dùng qemu-img convert QCOW2 -> Raw rồi thay thế /mnt/disk.img, resize lên 450GB
 #   4. Cài OVMF và copy firmware vào /mnt
 #   5. Chọn cấu hình VM: 1) 2vCPU|7GB|450GB  2) 4vCPU|15GB|450GB
 #   6. Tối ưu RAM trên GHCS (best-effort, không làm dừng script nếu lỗi)
@@ -40,18 +40,30 @@
 #   - Detect định dạng image bằng qemu-img thay vì giả định luôn là qcow2
 #   - cpulimit không có flag "-m" (đó là của timeout): bỏ "-m", thêm "-b" để chạy nền
 #     ổn định, kiểm tra PID sống sau 1s (trước đây chỉ ghi pidfile mù)
-#   - Convert image để sót disk.qcow2 ~1GB + disk.img.tmp khi lỗi: dọn sạch trong trap
-#   - resize bằng qemu-img trên file raw không có backing sẽ fail thầm lặng rồi fallback
-#     truncate (ghi đè mất dữ liệu nếu file đang dùng): chỉ truncate khi file chưa từng
-#     được resize/ghi, và kiểm tra lại kích thước sau resize
 #   - hostfwd 3389 trùng cổng nếu GHCS đã dùng: cho phép đổi bằng biến RDP_HOST_PORT
-#   - "-serial file:..." ghi đè log mỗi lần chạy: thêm "-serial none" giữ nguyên + log
-#     console riêng bằng -chardev file,path=...,logappend=on để nối tiếp log cũ
+#   - "-serial file:..." ghi đè log mỗi lần chạy: dùng -chardev file,...,logappend=on
+#     để nối tiếp log cũ thay vì ghi đè
 #   - virtio-gpu cần guest có driver virtio-gpu: nếu VM trắng màn hình, đổi sang
 #     "-vga std" bằng biến VM_GPU=std (mặc định virtio)
 #   - Kiểm tra NOVNC_PORT/VNC/RDP không trùng nhau và nằm trong 1..65535
 #   - noVNC cũ (v1.4.0 + gói apt novnc) -> nâng lên latest v1.7.0, tải trực tiếp từ
 #     GitHub vào /mnt/novnc (không phụ thuộc gói apt cũ), tự detect thư mục giải nén
+#   - File tải dùng thẳng tên disk.img (nội dung QCOW2): tải xong dùng
+#     "qemu-img convert -O raw disk.img disk.raw.tmp" rồi mv thay thế disk.img
+#     (convert trực tiếp lên cùng file input=output sẽ lỗi/hỏng file).
+#     File disk.qcow2 của bản cũ (nếu có) được tự đổi tên/xoá khi nâng cấp.
+#   - Kiểm tra định dạng thật trước khi bỏ qua tải: disk.img còn là qcow2 thì
+#     convert tiếp thay vì nhầm là disk raw đã xong; file tạm khi convert được
+#     dọn sạch kể cả khi nhấn Ctrl-C (trap)
+#   - Dừng VM/noVNC cũ ngay sau bước mount (trước khi tải/convert/resize ổ đĩa)
+#     để không ghi đè disk.img/OVMF đang được VM cũ dùng
+#   - pid_alive qua /proc thay cho kill -0 (kill -0 báo sai với tiến trình root
+#     khi chạy script không bằng sudo); VNC bind 127.0.0.1 (chỉ localhost/noVNC
+#     nối vào được); cpulimit chạy bằng sudo khi QEMU thuộc root
+#   - Giữ nguyên OVMF_VARS đã có thay vì copy đè mỗi lần chạy (tránh reset
+#     biến EFI/boot order); menu chống lặp vô hạn khi hết input (EOF)
+#   - Chặn tải nối (resume) nhầm sang OS khác bằng file .disk-source-url:
+#     đổi lựa chọn OS thì tải lại từ đầu thay vì nối đuôi file cũ gây hỏng image
 
 set -o pipefail
 
@@ -63,9 +75,9 @@ VM_GPU="${VM_GPU:-virtio}"         # virtio (mặc định) hoặc std nếu gue
 DISK_SIZE_GB="${DISK_SIZE_GB:-450}" # Dung lượng disk VM sau khi resize
 VM_UUID="${VM_UUID:-e47ddb84-fb4d-46f9-b531-14bb15156336}"
 MNT="/mnt"                          # Mọi thứ đều bỏ vào /mnt
-DISK_IMG="$MNT/disk.img"            # File ổ đĩa sau khi đã chuyển sang Raw
-DISK_TMP="$MNT/disk.img.tmp"        # File tạm khi convert (đặt cạnh DISK_IMG để mv cùng filesystem)
-QCOW2_TMP="$MNT/disk.qcow2"         # File tải về (qcow2) trước khi convert
+DISK_IMG="$MNT/disk.img"            # File ổ đĩa duy nhất: khi tải về chứa QCOW2, sau convert sẽ là Raw
+DISK_RAW_TMP="$MNT/disk.raw.tmp"    # File Raw tạm khi convert (cùng thư mục /mnt để mv thay thế tức thì)
+DISK_SOURCE_FILE="$MNT/.disk-source-url" # URL của image đã tải, tránh resume nhầm sang OS khác
 OVMF_CODE_DST="$MNT/OVMF_CODE.fd"
 OVMF_VARS_DST="$MNT/OVMF_VARS.fd"
 OVMF_SINGLE_DST="$MNT/OVMF.fd"
@@ -81,6 +93,16 @@ UBUNTU_2404_URL="https://github.com/MinhNeko-Group/linux/releases/download/cloud
 NOVNC_VERSION="${NOVNC_VERSION:-}"
 NOVNC_SKIP_DOWNLOAD="${NOVNC_SKIP_DOWNLOAD:-0}"
 
+# Dọn file tạm (convert Raw dở, giải nén noVNC dở) khi thoát script kể cả Ctrl-C.
+# File disk.img gốc (QCOW2) luôn được giữ lại để chạy sau convert tiếp, không bị xoá oan.
+cleanup_tmp_files() {
+    rm -f "$DISK_RAW_TMP" 2>/dev/null || true
+    rm -rf "$MNT/.novnc-extract" 2>/dev/null || true
+}
+trap cleanup_tmp_files EXIT
+trap 'cleanup_tmp_files; exit 130' INT
+trap 'cleanup_tmp_files; exit 143' TERM
+
 # ---------- sudo (nếu đã là root thì không cần sudo) ----------
 SUDO=()
 if [ "$(id -u)" -ne 0 ]; then
@@ -90,6 +112,12 @@ if [ "$(id -u)" -ne 0 ]; then
     fi
     SUDO=(sudo)
 fi
+
+# Kiểm tra tiến trình còn sống qua /proc (kill -0 báo sai với tiến trình của root
+# khi người chạy không phải root, ví dụ QEMU khởi động bằng sudo)
+pid_alive() {
+    [ -n "${1:-}" ] && [ -d "/proc/$1" ]
+}
 
 # Đọc từ terminal kể cả khi script được chạy bằng curl | bash
 if { : </dev/tty; } 2>/dev/null; then
@@ -154,6 +182,10 @@ fi
 if [ "$(uname -m)" != "x86_64" ]; then
     echo "Lỗi: script này cần máy x86_64 (hiện tại: $(uname -m))."
     exit 1
+fi
+
+if [ "$NOVNC_PORT" -lt 1024 ] && [ "$(id -u)" -ne 0 ]; then
+    echo "Cảnh báo: NOVNC_PORT=$NOVNC_PORT < 1024 cần quyền root để mở port. Hãy chạy script bằng sudo/root hoặc chọn port >= 1024."
 fi
 
 echo "=============================="
@@ -281,6 +313,9 @@ mount_large_disk() {
     "${SUDO[@]}" mount "$target_dev" "$MNT"
     if [ $? -ne 0 ]; then
         echo "Lỗi khi mount phân vùng $target_dev vào /mnt. Vui lòng kiểm tra lại."
+        echo "Danh sách ổ đĩa hiện tại:"
+        lsblk -o NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE || true
+        echo "Gợi ý: phân vùng cần có sẵn filesystem (ext4/xfs/ntfs...). Script không tự format để tránh mất dữ liệu."
         exit 1
     fi
     echo "Phân vùng $target_dev đã được mount vào /mnt."
@@ -293,16 +328,129 @@ ensure_mnt_writable() {
 }
 
 # =====================================================================
-# 3. Chọn hệ điều hành, tải image, chuyển QCOW2 -> Raw, resize 450GB
+# 3. Chọn hệ điều hành, tải image (disk.img/QCOW2), chuyển QCOW2 -> Raw, resize 450GB
 # =====================================================================
+# Đọc định dạng thật của image bằng qemu-img (file có thể tên .img nhưng ruột là qcow2)
+detect_image_format() {
+    qemu-img info --output=json "$1" 2>/dev/null | grep -o '"format": *"[^"]*"' | head -n 1 | cut -d'"' -f4 || true
+}
+
+# Tải image về đúng tên đích (ở đây là /mnt/disk.img).
+# resume=1: tải nối vào file đang có (wget -c / curl -C -) - dùng khi file đã tải dở/đã đủ nhưng chưa convert.
+# resume=0: xoá file cũ rồi tải sạch từ đầu - dùng khi tải mới hoặc đổi OS.
+download_image() {
+    local url="$1" dest="$2" resume="${3:-0}"
+    local dl_rc=0
+
+    echo "[3/8] Đang tải image về $dest ..."
+    echo "      URL: $url"
+
+    if [ "$resume" != "1" ]; then
+        rm -f "$dest" || true
+    fi
+
+    if command -v wget >/dev/null 2>&1; then
+        if [ "$resume" = "1" ]; then
+            wget -c --show-progress -O "$dest" "$url"
+        else
+            wget --show-progress -O "$dest" "$url"
+        fi
+        dl_rc=$?
+    elif command -v curl >/dev/null 2>&1; then
+        if [ "$resume" = "1" ]; then
+            curl -L -C - --fail -o "$dest" "$url"
+        else
+            curl -L --fail -o "$dest" "$url"
+        fi
+        dl_rc=$?
+        # curl -C - lên file đã tải đủ sẽ bị server trả 416 và báo lỗi;
+        # nếu qemu-img vẫn đọc được file thì coi như đã tải đủ, tiếp tục convert.
+        if [ $dl_rc -ne 0 ] && [ "$resume" = "1" ]; then
+            if [ -n "$(detect_image_format "$dest")" ]; then
+                echo "[3/8] Lưu ý: tải bổ sung báo lỗi (file có thể đã tải đủ từ trước). qemu-img vẫn đọc được, tiếp tục."
+                dl_rc=0
+            fi
+        fi
+    else
+        echo "Lỗi: không có wget hoặc curl để tải image."
+        return 1
+    fi
+
+    if [ $dl_rc -ne 0 ] || [ ! -s "$dest" ]; then
+        echo "Lỗi khi tải image. Vui lòng kiểm tra lại mạng và URL."
+        return 1
+    fi
+
+    # Ghi lại URL nguồn để lần chạy sau không resume nhầm sang OS khác
+    printf '%s' "$url" >"$DISK_SOURCE_FILE" 2>/dev/null || true
+    return 0
+}
+
+# Chuyển /mnt/disk.img từ QCOW2 sang Raw bằng qemu-img.
+# Không convert trực tiếp lên cùng file (input = output sẽ lỗi/hỏng):
+# convert ra $DISK_RAW_TMP trước, kiểm tra đúng định dạng Raw rồi mới mv thay thế.
+# Nếu convert thất bại thì giữ nguyên disk.img (QCOW2) để chạy lại/thử lại được.
+convert_disk_img() {
+    local img_format=""
+    img_format=$(detect_image_format "$DISK_IMG")
+    echo "[3/8] Định dạng $DISK_IMG: ${img_format:-không xác định được}"
+
+    if [ "$img_format" = "raw" ]; then
+        echo "[3/8] $DISK_IMG đã là Raw, không cần convert."
+        return 0
+    fi
+
+    # Cảnh báo dung lượng trống (file Raw cần chỗ chứa virtual-size, trừ phần sparse)
+    local virt_bytes="" avail_bytes=""
+    virt_bytes=$(qemu-img info --output=json "$DISK_IMG" 2>/dev/null | grep -o '"virtual-size": *[0-9]*' | grep -o '[0-9][0-9]*' | head -n 1)
+    avail_bytes=$(df -PB1 "$MNT" 2>/dev/null | awk 'NR==2 {print $4}')
+    if [ -n "$virt_bytes" ] && [ -n "$avail_bytes" ] && [ "$avail_bytes" -lt "$virt_bytes" ]; then
+        echo "[3/8] Cảnh báo: dung lượng trống tại /mnt nhỏ hơn virtual-size của image."
+        echo "      qemu-img convert tạo file sparse ở vùng rỗng nên thường vẫn chạy được; nếu báo hết dung lượng, hãy giải phóng chỗ trống rồi chạy lại."
+    fi
+
+    echo "[3/8] Đang chuyển QCOW2 sang Raw bằng qemu-img..."
+    echo "      $DISK_IMG (QCOW2) -> $DISK_RAW_TMP (Raw) -> $DISK_IMG"
+    rm -f "$DISK_RAW_TMP" || true
+    # Không ép "-f qcow2": để qemu-img tự nhận diện định dạng đầu vào
+    if ! "${SUDO[@]}" qemu-img convert -O raw -p "$DISK_IMG" "$DISK_RAW_TMP"; then
+        echo "Lỗi khi convert QCOW2 sang Raw bằng qemu-img. Thông tin image:"
+        qemu-img info "$DISK_IMG" || true
+        rm -f "$DISK_RAW_TMP" || true
+        return 1
+    fi
+
+    local out_format=""
+    out_format=$(detect_image_format "$DISK_RAW_TMP")
+    if [ "$out_format" != "raw" ]; then
+        echo "Lỗi: file sau convert không phải Raw (định dạng: ${out_format:-không xác định được}). Giữ nguyên $DISK_IMG gốc, không thay thế."
+        rm -f "$DISK_RAW_TMP" || true
+        return 1
+    fi
+
+    "${SUDO[@]}" mv -f "$DISK_RAW_TMP" "$DISK_IMG"
+    if [ $? -ne 0 ]; then
+        echo "Lỗi khi thay thế $DISK_IMG bằng file Raw vừa convert ($DISK_RAW_TMP)."
+        return 1
+    fi
+    echo "[3/8] Convert hoàn tất: $DISK_IMG đã là Raw ($(du -h "$DISK_IMG" | cut -f1))"
+    return 0
+}
+
 choose_and_download_os() {
     echo "[3/8] Chọn một trong số hệ điều hành dưới đây (tôi sẽ update dần dần những hệ điều hành khác):"
     echo "1. Ubuntu 22.04 LTS"
     echo "2. Ubuntu 24.04 LTS"
 
     os_choice=""
+    attempts=0
     while true; do
-        read -r -p "Nhập lựa chọn (1/2): " os_choice <"$TTY" || os_choice=""
+        attempts=$((attempts + 1))
+        if [ "$attempts" -gt 10 ]; then
+            echo "Lỗi: nhập lựa chọn quá 10 lần (hoặc hết input từ terminal). Vui lòng chạy lại script."
+            exit 1
+        fi
+        read -r -p "Nhập lựa chọn (1/2): " os_choice <"$TTY" || os_choice="${os_choice:-}"
         # Chấp nhận cả "1." / " 1 " do người dùng gõ thừa dấu cách
         os_choice=$(printf '%s' "$os_choice" | tr -d ' \r\t.')
         case "$os_choice" in
@@ -322,71 +470,60 @@ choose_and_download_os() {
             ;;
     esac
 
-    # Nếu disk.img đã tồn tại và hợp lệ thì bỏ qua tải + convert (chạy lại script không mất thời gian)
-    if [ -f "$DISK_IMG" ] && command -v qemu-img >/dev/null 2>&1; then
-        if qemu-img info "$DISK_IMG" >/dev/null 2>&1; then
-            disk_bytes=$(stat -c%s "$DISK_IMG" 2>/dev/null || echo 0)
-            if [ "$disk_bytes" -gt 1073741824 ]; then
-                echo "[3/8] Đã có $DISK_IMG (raw, $(du -h "$DISK_IMG" | cut -f1)). Bỏ qua bước tải và convert."
-                echo "      (Xoá $DISK_IMG rồi chạy lại script nếu muốn tải lại image.)"
+    # Tự động đổi tên file tải của bản cũ (disk.qcow2) sang disk.img nếu còn sót
+    if [ -f "$MNT/disk.qcow2" ]; then
+        if [ ! -f "$DISK_IMG" ]; then
+            echo "[3/8] Phát hiện file tải cũ $MNT/disk.qcow2, đang đổi tên thành $DISK_IMG..."
+            mv "$MNT/disk.qcow2" "$DISK_IMG" || true
+        else
+            echo "[3/8] Phát hiện file cũ $MNT/disk.qcow2 không còn cần thiết (đã có $DISK_IMG), đang xoá để giải phóng dung lượng..."
+            rm -f "$MNT/disk.qcow2" || true
+        fi
+    fi
+
+    # Đã có disk.img thì xử lý theo định dạng thật bên trong file
+    if [ -f "$DISK_IMG" ] && [ -s "$DISK_IMG" ]; then
+        existing_format=$(detect_image_format "$DISK_IMG")
+        existing_bytes=$(stat -c%s "$DISK_IMG" 2>/dev/null || echo 0)
+
+        # Đã là Raw hoàn chỉnh -> bỏ qua tải + convert (chạy lại script không mất thời gian)
+        if [ "$existing_format" = "raw" ] && [ "$existing_bytes" -gt 1073741824 ]; then
+            echo "[3/8] Đã có $DISK_IMG (raw, $(du -h "$DISK_IMG" | cut -f1)). Bỏ qua bước tải và convert."
+            echo "      (Xoá $DISK_IMG rồi chạy lại script nếu muốn tải lại image.)"
+            resize_disk
+            return 0
+        fi
+
+        # Còn là QCOW2 (tải xong nhưng chưa convert, hoặc tải dở) -> không tải mới, convert ngay
+        if [ "$existing_format" = "qcow2" ]; then
+            prev_url=$(cat "$DISK_SOURCE_FILE" 2>/dev/null || true)
+            if [ -n "$prev_url" ] && [ "$prev_url" != "$IMAGE_URL" ]; then
+                echo "[3/8] $DISK_IMG hiện tại thuộc về image khác URL đã chọn, đang xoá để tải lại đúng hệ điều hành..."
+                rm -f "$DISK_IMG" "$DISK_SOURCE_FILE" || true
+            else
+                echo "[3/8] Đã có $DISK_IMG ở định dạng QCOW2. Bỏ qua bước tải mới, sẽ convert sang Raw ngay."
+                # Tải bổ sung để hoàn tất nếu lần trước tải dở; mạng lỗi thì vẫn thử convert file hiện có
+                if ! download_image "$IMAGE_URL" "$DISK_IMG" 1; then
+                    echo "[3/8] Cảnh báo: tải bổ sung thất bại, thử convert file hiện có..."
+                fi
+                if ! convert_disk_img; then
+                    echo "[3/8] Convert thất bại (file có thể tải dở/hỏng). Đang tải lại image từ đầu rồi convert..."
+                    rm -f "$DISK_IMG" "$DISK_SOURCE_FILE" || true
+                    download_image "$IMAGE_URL" "$DISK_IMG" 0 || exit 1
+                    convert_disk_img || exit 1
+                fi
                 resize_disk
                 return 0
             fi
+        else
+            echo "[3/8] $DISK_IMG hiện tại không đọc được/không rõ định dạng, đang tải lại từ đầu..."
+            rm -f "$DISK_IMG" "$DISK_SOURCE_FILE" || true
         fi
     fi
 
-    echo "[3/8] Đang tải image về $QCOW2_TMP ..."
-    echo "      URL: $IMAGE_URL"
-    # Dọn file tải dở từ lần chạy trước để wget -c / curl -C - không nối vào file hỏng
-    # (chỉ dọn nếu file không phải image hợp lệ)
-    if [ -f "$QCOW2_TMP" ] && [ -s "$QCOW2_TMP" ]; then
-        if ! qemu-img info "$QCOW2_TMP" >/dev/null 2>&1; then
-            echo "[3/8] File tải dở $QCOW2_TMP không hợp lệ, đang xoá để tải lại từ đầu..."
-            rm -f "$QCOW2_TMP" || true
-        fi
-    fi
-    if command -v wget >/dev/null 2>&1; then
-        wget -c --show-progress -O "$QCOW2_TMP" "$IMAGE_URL"
-    elif command -v curl >/dev/null 2>&1; then
-        curl -L -C - --fail -o "$QCOW2_TMP" "$IMAGE_URL"
-    else
-        echo "Lỗi: không có wget hoặc curl để tải image."
-        exit 1
-    fi
-    if [ $? -ne 0 ] || [ ! -s "$QCOW2_TMP" ]; then
-        echo "Lỗi khi tải image. Vui lòng kiểm tra lại mạng và URL."
-        exit 1
-    fi
-
-    # Nhận dạng định dạng thật bằng qemu-img rồi mới convert
-    img_format=$(qemu-img info --output=json "$QCOW2_TMP" 2>/dev/null | grep -o '"format": *"[^"]*"' | head -n 1 | cut -d'"' -f4)
-    echo "[3/8] Định dạng image tải về: ${img_format:-không xác định được}"
-
-    echo "[3/8] Đang chuyển QCOW2 sang Raw thành $DISK_IMG ..."
-    # Dọn file tạm cũ trước khi convert để tránh convert chồng lên file dở
-    rm -f "$DISK_TMP" || true
-    if [ "$img_format" = "raw" ]; then
-        "${SUDO[@]}" mv -f "$QCOW2_TMP" "$DISK_TMP"
-    else
-        # Mặc định convert theo qcow2; nếu file thực sự không phải qcow2 thì lỗi sẽ hiện rõ ở đây
-        "${SUDO[@]}" qemu-img convert -f qcow2 -O raw -p "$QCOW2_TMP" "$DISK_TMP"
-        convert_rc=$?
-        if [ $convert_rc -ne 0 ]; then
-            echo "Lỗi khi convert QCOW2 sang Raw. Thông tin image:"
-            qemu-img info "$QCOW2_TMP" || true
-            rm -f "$DISK_TMP" || true
-            exit 1
-        fi
-    fi
-    "${SUDO[@]}" mv -f "$DISK_TMP" "$DISK_IMG"
-    if [ $? -ne 0 ]; then
-        echo "Lỗi khi di chuyển $DISK_TMP thành $DISK_IMG."
-        exit 1
-    fi
-    # Convert xong thì xoá file qcow2 gốc để không tốn ~1GB dung lượng /mnt
-    rm -f "$QCOW2_TMP" || true
-    echo "[3/8] Convert hoàn tất: $DISK_IMG ($(du -h "$DISK_IMG" | cut -f1))"
-
+    # Tải mới: tên file là disk.img (nội dung QCOW2), tải xong chuyển QCOW2 -> Raw bằng qemu-img
+    download_image "$IMAGE_URL" "$DISK_IMG" 0 || exit 1
+    convert_disk_img || exit 1
     resize_disk
 }
 
@@ -405,8 +542,8 @@ resize_disk() {
         fi
         echo "[3/8] Đang resize disk lên ${DISK_SIZE_GB}GB..."
         # qemu-img resize chỉ resize được image có metadata (qcow2); với raw thuần nó
-        # sẽ báo lỗi -> khi đó mới dùng truncate (an toàn vì truncate chỉ nới dài file,
-        # không ghi đè dữ liệu đầu file). Kiểm tra lại kích thước sau khi resize.
+        # sẽ báo lỗi -> khi đó mới dùng truncate (truncate chỉ nới dài file khi tăng
+        # kích thước, không ghi đè dữ liệu đầu file). Kiểm tra lại kích thước sau resize.
         if ! qemu-img resize "$DISK_IMG" "${DISK_SIZE_GB}G" 2>/dev/null; then
             "${SUDO[@]}" truncate -s "${DISK_SIZE_GB}G" "$DISK_IMG" || {
                 echo "Lỗi khi resize $DISK_IMG lên ${DISK_SIZE_GB}GB."
@@ -447,16 +584,24 @@ setup_ovmf() {
     if [ -n "$code_src" ] && [ -n "$vars_src" ]; then
         OVMF_MODE="split"
         "${SUDO[@]}" cp -f "$code_src" "$OVMF_CODE_DST"
-        # VARS phải là bản ghi được (VM sẽ ghi biến EFI vào đây) -> copy riêng, không dùng chung file gốc.
-        # Lưu ý: copy lại mỗi lần chạy script sẽ reset biến EFI (boot order) về mặc định;
-        # nếu VM đã boot được mà chạy lại script thì boot vẫn hoạt động vì -boot order=c.
-        "${SUDO[@]}" cp -f "$vars_src" "$OVMF_VARS_DST"
+        # VARS là nơi VM ghi biến EFI/boot order: chỉ copy lần đầu, các lần chạy sau
+        # giữ nguyên file đã có để không reset trạng thái EFI của VM.
+        if [ -f "$OVMF_VARS_DST" ] && [ -s "$OVMF_VARS_DST" ]; then
+            echo "[4/8] Giữ nguyên $OVMF_VARS_DST hiện có (bảo toàn biến EFI/boot order)."
+        else
+            "${SUDO[@]}" cp -f "$vars_src" "$OVMF_VARS_DST"
+            echo "[4/8] OVMF (split): VARS=$vars_src -> $OVMF_VARS_DST"
+        fi
         echo "[4/8] OVMF (split): CODE=$code_src -> $OVMF_CODE_DST"
-        echo "[4/8] OVMF (split): VARS=$vars_src -> $OVMF_VARS_DST"
     elif [ -n "$single_src" ]; then
         OVMF_MODE="single"
-        "${SUDO[@]}" cp -f "$single_src" "$OVMF_SINGLE_DST"
-        echo "[4/8] OVMF (single): $single_src -> $OVMF_SINGLE_DST"
+        # File đơn chứa cả CODE+VARS (ghi được): giữ nguyên nếu đã có để bảo toàn biến EFI
+        if [ -f "$OVMF_SINGLE_DST" ] && [ -s "$OVMF_SINGLE_DST" ]; then
+            echo "[4/8] Giữ nguyên $OVMF_SINGLE_DST hiện có (bảo toàn biến EFI/boot order)."
+        else
+            "${SUDO[@]}" cp -f "$single_src" "$OVMF_SINGLE_DST"
+            echo "[4/8] OVMF (single): $single_src -> $OVMF_SINGLE_DST"
+        fi
     else
         echo "Lỗi: không tìm thấy file OVMF nào trong /usr/share/OVMF, /usr/share/ovmf, /usr/share/qemu."
         echo "     Gói ovmf có thể chưa cài đúng. Chạy: sudo apt install -y ovmf"
@@ -476,8 +621,14 @@ choose_vm_spec() {
     echo "2. 4vCPU | 15GB RAM | 450GB Disk"
 
     spec_choice=""
+    attempts=0
     while true; do
-        read -r -p "Nhập lựa chọn (1/2): " spec_choice <"$TTY" || spec_choice=""
+        attempts=$((attempts + 1))
+        if [ "$attempts" -gt 10 ]; then
+            echo "Lỗi: nhập lựa chọn quá 10 lần (hoặc hết input từ terminal). Vui lòng chạy lại script."
+            exit 1
+        fi
+        read -r -p "Nhập lựa chọn (1/2): " spec_choice <"$TTY" || spec_choice="${spec_choice:-}"
         spec_choice=$(printf '%s' "$spec_choice" | tr -d ' \r\t.')
         case "$spec_choice" in
             1|2) break ;;
@@ -531,19 +682,24 @@ optimize_ram_ghcs() {
 # =====================================================================
 stop_old_processes() {
     for pidfile in "$QEMU_PIDFILE" "$NOVNC_PIDFILE" "$CPULIMIT_PIDFILE"; do
-        if [ -f "$pidfile" ]; then
-            old_pid=$(cat "$pidfile" 2>/dev/null || true)
-            case "$old_pid" in
-                ''|*[!0-9]*) continue ;;
-            esac
-            if kill -0 "$old_pid" >/dev/null 2>&1; then
-                echo "[7/8] Đang tắt tiến trình cũ PID $old_pid ($pidfile) để khởi chạy lại sạch..."
-                "${SUDO[@]}" kill "$old_pid" >/dev/null 2>&1 || true
-                sleep 2
-                kill -0 "$old_pid" >/dev/null 2>&1 && "${SUDO[@]}" kill -9 "$old_pid" >/dev/null 2>&1 || true
+        [ -f "$pidfile" ] || continue
+        old_pid=$(cat "$pidfile" 2>/dev/null || true)
+        case "$old_pid" in
+            ''|*[!0-9]*) rm -f "$pidfile" || true; continue ;;
+        esac
+        if pid_alive "$old_pid"; then
+            echo "[*] Đang tắt tiến trình cũ PID $old_pid ($pidfile)..."
+            "${SUDO[@]}" kill "$old_pid" >/dev/null 2>&1 || true
+            # Đợi tiến trình chết hẳn (tối đa ~5s) rồi mới kill -9 nếu còn sống
+            for _ in $(seq 1 10); do
+                pid_alive "$old_pid" || break
+                sleep 0.5
+            done
+            if pid_alive "$old_pid"; then
+                "${SUDO[@]}" kill -9 "$old_pid" >/dev/null 2>&1 || true
             fi
-            rm -f "$pidfile" || true
         fi
+        rm -f "$pidfile" || true
     done
 }
 
@@ -617,21 +773,21 @@ start_vm() {
         -uuid "$VM_UUID" \
         -device intel-hda,id=snd0 \
         -device hda-duplex,bus=snd0.0 \
-        -vnc ":$VNC_DISPLAY" \
+        -vnc "127.0.0.1:$VNC_DISPLAY" \
         -chardev "file,id=console0,path=$VM_CONSOLE_LOG,logappend=on" \
         -serial chardev:console0
 
     if [ $? -ne 0 ]; then
         echo "Lỗi: QEMU không khởi động được. Kiểm tra log, kiểm tra /dev/kvm và file disk."
         echo "     Thử chạy thủ công để xem lỗi đầy đủ:"
-        echo "     $QEMU_BIN -machine q35,usb=on,accel=$ACCEL -cpu $CPU_MODEL -m $VM_RAM -drive file=$DISK_IMG,format=raw,if=virtio -vnc :$VNC_DISPLAY -display none"
+        echo "     $QEMU_BIN -machine q35,usb=on,accel=$ACCEL -cpu $CPU_MODEL -m $VM_RAM -drive file=$DISK_IMG,format=raw,if=virtio -vnc 127.0.0.1:$VNC_DISPLAY -display none"
         exit 1
     fi
 
     sleep 2
     VM_PID=""
     [ -f "$QEMU_PIDFILE" ] && VM_PID=$(cat "$QEMU_PIDFILE" 2>/dev/null || true)
-    if [ -z "$VM_PID" ] || ! kill -0 "$VM_PID" >/dev/null 2>&1; then
+    if ! pid_alive "$VM_PID"; then
         echo "Lỗi: QEMU đã thoát ngay sau khi khởi động. Xem console log:"
         tail -n 50 "$VM_CONSOLE_LOG" 2>/dev/null || true
         exit 1
@@ -640,16 +796,19 @@ start_vm() {
 
     # cpulimit theo PID (bản nháp dùng "cpulimit -- sudo kvm -daemonize" sẽ mất track PID).
     # Lưu ý: cpulimit không có flag "-m" (đó là của timeout) -> chỉ dùng -l 80 -p PID.
+    # QEMU chạy bằng sudo nên cpulimit cũng cần sudo mới theo dõi được tiến trình.
     # Dùng -b để cpulimit tự chạy nền, rồi kiểm tra PID còn sống trước khi ghi pidfile.
     if command -v cpulimit >/dev/null 2>&1; then
-        cpulimit -b -l 80 -p "$VM_PID" -o "$MNT/cpulimit.log" >/dev/null 2>&1 || true
+        "${SUDO[@]}" cpulimit -b -l 80 -p "$VM_PID" -o "$MNT/cpulimit.log" >/dev/null 2>&1 || true
         sleep 1
-        # cpulimit -b fork nền và in ra PID của nó; tìm PID theo tiến trình con của VM_PID
         CPULIMIT_PID=""
         if command -v pgrep >/dev/null 2>&1; then
             CPULIMIT_PID=$(pgrep -n -f "cpulimit.*-p $VM_PID" 2>/dev/null || true)
+            if [ -z "$CPULIMIT_PID" ]; then
+                CPULIMIT_PID=$("${SUDO[@]}" pgrep -n -f "cpulimit.*-p $VM_PID" 2>/dev/null || true)
+            fi
         fi
-        if [ -n "$CPULIMIT_PID" ] && kill -0 "$CPULIMIT_PID" >/dev/null 2>&1; then
+        if [ -n "$CPULIMIT_PID" ] && pid_alive "$CPULIMIT_PID"; then
             echo "$CPULIMIT_PID" >"$CPULIMIT_PIDFILE"
             echo "[7/8] Đã giới hạn CPU cho QEMU bằng cpulimit -l 80 (QEMU PID $VM_PID, cpulimit PID $CPULIMIT_PID), log: $MNT/cpulimit.log"
         else
@@ -671,7 +830,7 @@ start_vm() {
     done
     if command -v ss >/dev/null 2>&1; then
         if ss -tln 2>/dev/null | grep -q ":$VNC_ACTUAL_PORT "; then
-            echo "[7/8] VNC đang nghe trên port $VNC_ACTUAL_PORT (display :$VNC_DISPLAY)"
+            echo "[7/8] VNC đang nghe trên port $VNC_ACTUAL_PORT (display :$VNC_DISPLAY, chỉ localhost)"
         else
             echo "[7/8] Cảnh báo: chưa thấy VNC port $VNC_ACTUAL_PORT sau 10s. Kiểm tra log $VM_CONSOLE_LOG"
         fi
@@ -704,38 +863,48 @@ start_novnc() {
 
     NOVNC_DIR="$MNT/novnc"
     NOVNC_VERSION_FILE="$NOVNC_DIR/.novnc-version"
+    installed_ver=$(cat "$NOVNC_VERSION_FILE" 2>/dev/null || true)
 
-    # Xác định phiên bản cần dùng: ưu tiên biến đã ghim, không thì lấy latest
-    if [ -z "$NOVNC_VERSION" ]; then
-        echo "[8/8] Đang lấy phiên bản noVNC latest từ GitHub..."
-        if ! NOVNC_VERSION=$(resolve_novnc_latest_tag); then
-            echo "[8/8] Cảnh báo: không lấy được latest (mạng?), dùng fallback v1.7.0"
-            NOVNC_VERSION="v1.7.0"
-        fi
-    fi
-    NOVNC_TARBALL_URL="https://github.com/novnc/noVNC/archive/refs/tags/${NOVNC_VERSION}.tar.gz"
-    echo "[8/8] Sẽ dùng noVNC $NOVNC_VERSION ($NOVNC_TARBALL_URL)"
-
-    # Chỉ tải lại khi: chưa có thư mục, khác phiên bản đã cài, hoặc file cài bị thiếu/hỏng.
-    # Đặt NOVNC_SKIP_DOWNLOAD=1 để dùng bản đã có trong /mnt/novnc bất kể phiên bản.
+    # Quyết định có cần tải hay không trước khi gọi mạng lấy latest:
+    # - NOVNC_SKIP_DOWNLOAD=1 + đã có bản cài -> dùng luôn, khỏi cần mạng
+    # - Không lấy được latest nhưng đã có bản cài -> dùng bản đã cài thay vì ép tải fallback
     need_download=1
     if [ "$NOVNC_SKIP_DOWNLOAD" = "1" ] && [ -f "$NOVNC_DIR/vnc.html" ]; then
         need_download=0
+        if [ -n "$installed_ver" ]; then
+            NOVNC_VERSION="$installed_ver"
+        elif [ -z "$NOVNC_VERSION" ]; then
+            NOVNC_VERSION="đã có sẵn"
+        fi
         echo "[8/8] NOVNC_SKIP_DOWNLOAD=1: dùng noVNC đã có tại $NOVNC_DIR (bỏ qua tải)."
-    elif [ -f "$NOVNC_DIR/vnc.html" ] && [ -f "$NOVNC_VERSION_FILE" ]; then
-        installed_ver=$(cat "$NOVNC_VERSION_FILE" 2>/dev/null || true)
-        if [ "$installed_ver" = "$NOVNC_VERSION" ]; then
+    else
+        if [ -z "$NOVNC_VERSION" ]; then
+            echo "[8/8] Đang lấy phiên bản noVNC latest từ GitHub..."
+            if ! resolved_ver=$(resolve_novnc_latest_tag); then
+                if [ -n "$installed_ver" ] && [ -f "$NOVNC_DIR/vnc.html" ]; then
+                    NOVNC_VERSION="$installed_ver"
+                    need_download=0
+                    echo "[8/8] Cảnh báo: không lấy được latest (mạng?), dùng bản đã cài $NOVNC_VERSION."
+                else
+                    NOVNC_VERSION="v1.7.0"
+                    echo "[8/8] Cảnh báo: không lấy được latest (mạng?), dùng fallback v1.7.0"
+                fi
+            else
+                NOVNC_VERSION="$resolved_ver"
+            fi
+        fi
+        # Đã cài đúng phiên bản cần dùng -> bỏ qua tải
+        if [ "$need_download" -eq 1 ] && [ -f "$NOVNC_DIR/vnc.html" ] && [ "$installed_ver" = "$NOVNC_VERSION" ]; then
             need_download=0
             echo "[8/8] Đã có noVNC $NOVNC_VERSION tại $NOVNC_DIR. Bỏ qua tải."
-        else
-            echo "[8/8] noVNC hiện tại (${installed_ver:-không rõ}) khác $NOVNC_VERSION, sẽ tải lại bản mới."
+        elif [ "$need_download" -eq 1 ] && [ -f "$NOVNC_DIR/vnc.html" ]; then
+            echo "[8/8] noVNC hiện tại (${installed_ver:-không rõ phiên bản}) khác $NOVNC_VERSION, sẽ tải bản mới."
         fi
-    elif [ -f "$NOVNC_DIR/vnc.html" ] && [ ! -f "$NOVNC_VERSION_FILE" ]; then
-        # Bản cũ cài trước khi có file version (vd v1.4.0): coi như cần nâng cấp lên latest
-        echo "[8/8] Phát hiện noVNC cũ chưa rõ phiên bản tại $NOVNC_DIR, sẽ nâng cấp lên $NOVNC_VERSION."
     fi
 
     if [ "$need_download" -eq 1 ]; then
+        NOVNC_TARBALL_URL="https://github.com/novnc/noVNC/archive/refs/tags/${NOVNC_VERSION}.tar.gz"
+        echo "[8/8] Sẽ dùng noVNC $NOVNC_VERSION ($NOVNC_TARBALL_URL)"
         echo "[8/8] Đang tải noVNC $NOVNC_VERSION về $NOVNC_DIR ..."
         tmp_tgz="$MNT/novnc.tar.gz"
         tmp_extract="$MNT/.novnc-extract"
@@ -804,7 +973,7 @@ start_novnc() {
     sleep 1
 
     NOVNC_PID=$(cat "$NOVNC_PIDFILE" 2>/dev/null || true)
-    if [ -z "$NOVNC_PID" ] || ! kill -0 "$NOVNC_PID" >/dev/null 2>&1; then
+    if ! pid_alive "$NOVNC_PID"; then
         echo "Lỗi: noVNC không chạy được. Xem log $MNT/novnc.log:"
         cat "$MNT/novnc.log" 2>/dev/null || true
         exit 1
@@ -828,6 +997,7 @@ print_done() {
     echo "  HOÀN TẤT - VM ĐÃ ĐƯỢC KHỞI ĐỘNG"
     echo "=============================="
     echo "  Cấu hình VM : ${VM_VCPU}vCPU | ${VM_RAM} RAM | ${DISK_SIZE_GB}GB Disk ($DISK_IMG)"
+    echo "  Disk file   : $DISK_IMG (Raw)"
     echo "  noVNC       : http://localhost:$NOVNC_PORT/vnc.html   (mở port $NOVNC_PORT trên GHCS nếu cần) - bản $NOVNC_VERSION"
     echo "  VNC trực tiếp: localhost:$VNC_ACTUAL_PORT (display :$VNC_DISPLAY)"
     echo "  RDP forward : localhost:$RDP_HOST_PORT -> VM:3389 (user-mode networking)"
@@ -838,7 +1008,7 @@ print_done() {
     echo "  Log VM      : $VM_CONSOLE_LOG"
     echo "  Log noVNC   : $MNT/novnc.log"
     echo ""
-    echo "  Dừng VM:  sudo kill \$(cat $QEMU_PIDFILE) \$(cat $NOVNC_PIDFILE) 2>/dev/null; sudo kill \$(cat $CPULIMIT_PIDFILE) 2>/dev/null; true"
+    echo "  Dừng VM:  sudo kill \$(cat $QEMU_PIDFILE $NOVNC_PIDFILE $CPULIMIT_PIDFILE 2>/dev/null) 2>/dev/null; true"
     echo "=============================="
 }
 
@@ -846,6 +1016,9 @@ print_done() {
 install_packages
 mount_large_disk
 ensure_mnt_writable
+# Dừng VM/noVNC cũ ngay từ đây để không ghi đè disk.img/OVMF đang được VM cũ dùng
+# khi tải/convert/resize ở các bước sau
+stop_old_processes
 choose_and_download_os
 setup_ovmf
 choose_vm_spec
