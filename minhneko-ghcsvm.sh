@@ -24,7 +24,7 @@
 # Các bug đã fix so với bản nháp:
 #   - "-spice port=${SPICE_PORT}" -> thay bằng "-vnc :${VNC_DISPLAY}" (SPICE_PORT -> VNC_PORT)
 #   - Bỏ chardev "spicevmc" vì không còn SPICE server (giữ lại sẽ khiến QEMU lỗi khởi động)
-#   - "-soundhw hda" đã bị deprecated/removed ở QEMU mới -> "-device intel-hda + hda-duplex"
+#   - Bỏ hẳn card audio HDA theo yêu cầu (không dùng -soundhw/intel-hda/hda-duplex nữa)
 #   - "-vga virtio" deprecated -> "-vga none" + "-device virtio-gpu-pci" (Virtio GPU)
 #   - "-net nic,..." deprecated -> "-device virtio-net-pci,netdev=n0" + "-netdev user,..." (thêm card mạng)
 #   - OVMF: Ubuntu 24.04 dùng /usr/share/OVMF/OVMF_CODE.fd + OVMF_VARS.fd,
@@ -64,6 +64,12 @@
 #     biến EFI/boot order); menu chống lặp vô hạn khi hết input (EOF)
 #   - Chặn tải nối (resume) nhầm sang OS khác bằng file .disk-source-url:
 #     đổi lựa chọn OS thì tải lại từ đầu thay vì nối đuôi file cũ gây hỏng image
+#   - Luôn chạy KVM, không check /dev/kvm, không còn nhánh TCG (GHCS luôn có KVM):
+#     máy nào không có KVM sẽ báo lỗi rõ ràng ngay khi QEMU khởi động
+#   - Kiểm tra port VNC/RDP/noVNC có bị chiếm trước khi start để báo lỗi dễ hiểu,
+#     pattern pgrep của cpulimit thêm ranh giới số để không khớp nhầm PID khác,
+#     python tìm ổ đĩa bỏ qua disk đã có partition được mount, và cảnh báo khi
+#     disk.img Raw hiện tại thuộc OS khác với lựa chọn lần này
 
 set -o pipefail
 
@@ -259,7 +265,14 @@ def walk(devs):
             # Ưu tiên partition có sẵn filesystem (fstype), rồi đến dung lượng lớn nhất
             parts.append((0 if d.get("fstype") else 1, -size, name))
         if d.get("type") == "disk" and size > 500000000000:
-            disks.append((-size, name))
+            # Chỉ xét cả ổ đĩa khi chưa partition con nào của nó được mount
+            # (tránh chọn nhầm ổ hệ thống đã mount partition ở nơi khác)
+            child_mounted = any(
+                c.get("mountpoint") or any(c.get("mountpoints") or [])
+                for c in (d.get("children") or [])
+            )
+            if not child_mounted:
+                disks.append((-size, name))
         walk(d.get("children"))
 
 walk(data.get("blockdevices"))
@@ -488,6 +501,11 @@ choose_and_download_os() {
 
         # Đã là Raw hoàn chỉnh -> bỏ qua tải + convert (chạy lại script không mất thời gian)
         if [ "$existing_format" = "raw" ] && [ "$existing_bytes" -gt 1073741824 ]; then
+            prev_url=$(cat "$DISK_SOURCE_FILE" 2>/dev/null || true)
+            if [ -n "$prev_url" ] && [ "$prev_url" != "$IMAGE_URL" ]; then
+                echo "[3/8] Cảnh báo: $DISK_IMG hiện tại thuộc về image khác với lựa chọn lần này."
+                echo "      Script giữ nguyên disk cũ (không tự xoá ổ đĩa của VM). Muốn đổi OS thì xoá $DISK_IMG rồi chạy lại script."
+            fi
             echo "[3/8] Đã có $DISK_IMG (raw, $(du -h "$DISK_IMG" | cut -f1)). Bỏ qua bước tải và convert."
             echo "      (Xoá $DISK_IMG rồi chạy lại script nếu muốn tải lại image.)"
             resize_disk
@@ -703,6 +721,19 @@ stop_old_processes() {
     done
 }
 
+# Kiểm tra port đã có tiến trình khác nghe hay chưa để báo lỗi dễ hiểu
+# (thay vì QEMU/websockify fail với thông báo khó đọc). Gọi sau stop_old_processes.
+check_port_free() {
+    local port="$1" label="$2"
+    if command -v ss >/dev/null 2>&1; then
+        if ss -tln 2>/dev/null | grep -q ":${port} "; then
+            echo "Lỗi: $label port $port đang bị chiếm bởi tiến trình khác."
+            echo "     Đổi port bằng biến môi trường rồi chạy lại, ví dụ: NOVNC_PORT=6081 VNC_PORT=1 RDP_HOST_PORT=3390"
+            exit 1
+        fi
+    fi
+}
+
 start_vm() {
     echo "[7/8] Đang khởi chạy VM...."
 
@@ -714,17 +745,15 @@ start_vm() {
         exit 1
     fi
 
-    # Kiểm tra KVM: có /dev/kvm thì dùng host CPU + KVM, không có thì fallback TCG (chậm hơn nhiều)
-    if [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-        ACCEL="kvm"
-        # host đã bao gồm pae/nx; +svm chỉ dùng trên AMD có SVM, GHCS (Intel) không có -> bỏ đi để tránh lỗi
-        CPU_MODEL="host,+topoext,hv_relaxed,hv_spinlocks=0x1fff,hv-vapic,hv-time,kvm=on"
-        echo "[7/8] Phát hiện /dev/kvm -> chạy KVM (accel=$ACCEL, cpu=host)"
-    else
-        ACCEL="tcg"
-        CPU_MODEL="max,+topoext,hv_relaxed,hv_spinlocks=0x1fff,hv-vapic,hv-time"
-        echo "[7/8] Cảnh báo: không thấy /dev/kvm (GHCS không có nested virt?) -> fallback TCG, VM sẽ chậm."
-    fi
+    # Luôn chạy KVM (GHCS luôn có KVM): không check /dev/kvm, không fallback TCG.
+    # host đã bao gồm pae/nx; +svm chỉ dùng trên AMD có SVM, GHCS (Intel) không có -> bỏ đi để tránh lỗi
+    ACCEL="kvm"
+    CPU_MODEL="host,+topoext,hv_relaxed,hv_spinlocks=0x1fff,hv-vapic,hv-time,kvm=on"
+    echo "[7/8] Chạy VM bằng KVM (accel=kvm, cpu=host)"
+
+    # Kiểm tra port VNC/RDP còn trống trước khi start (tiến trình cũ đã tắt ở trên)
+    check_port_free "$VNC_ACTUAL_PORT" "VNC"
+    check_port_free "$RDP_HOST_PORT" "RDP hostfwd"
 
     # Tham số OVMF theo dạng firmware tìm thấy ở bước 4 (đã copy vào /mnt)
     OVMF_ARGS=()
@@ -771,14 +800,12 @@ start_vm() {
         -drive "file=$DISK_IMG,format=raw,if=virtio,cache=writeback" \
         "${OVMF_ARGS[@]}" \
         -uuid "$VM_UUID" \
-        -device intel-hda,id=snd0 \
-        -device hda-duplex,bus=snd0.0 \
         -vnc "127.0.0.1:$VNC_DISPLAY" \
         -chardev "file,id=console0,path=$VM_CONSOLE_LOG,logappend=on" \
         -serial chardev:console0
 
     if [ $? -ne 0 ]; then
-        echo "Lỗi: QEMU không khởi động được. Kiểm tra log, kiểm tra /dev/kvm và file disk."
+        echo "Lỗi: QEMU không khởi động được. Kiểm tra log và file disk (script luôn chạy KVM, không dùng TCG)."
         echo "     Thử chạy thủ công để xem lỗi đầy đủ:"
         echo "     $QEMU_BIN -machine q35,usb=on,accel=$ACCEL -cpu $CPU_MODEL -m $VM_RAM -drive file=$DISK_IMG,format=raw,if=virtio -vnc 127.0.0.1:$VNC_DISPLAY -display none"
         exit 1
@@ -803,9 +830,10 @@ start_vm() {
         sleep 1
         CPULIMIT_PID=""
         if command -v pgrep >/dev/null 2>&1; then
-            CPULIMIT_PID=$(pgrep -n -f "cpulimit.*-p $VM_PID" 2>/dev/null || true)
+            # Thêm ranh giới số sau PID để không khớp nhầm "-p 1234" khi tìm "-p 123"
+            CPULIMIT_PID=$(pgrep -n -f "cpulimit.*-p ${VM_PID}([[:space:]]|$)" 2>/dev/null || true)
             if [ -z "$CPULIMIT_PID" ]; then
-                CPULIMIT_PID=$("${SUDO[@]}" pgrep -n -f "cpulimit.*-p $VM_PID" 2>/dev/null || true)
+                CPULIMIT_PID=$("${SUDO[@]}" pgrep -n -f "cpulimit.*-p ${VM_PID}([[:space:]]|$)" 2>/dev/null || true)
             fi
         fi
         if [ -n "$CPULIMIT_PID" ] && pid_alive "$CPULIMIT_PID"; then
@@ -966,6 +994,9 @@ start_novnc() {
         echo "Lỗi: không cài được websockify (cần để noVNC nối vào VNC port $VNC_ACTUAL_PORT)."
         exit 1
     fi
+
+    # Kiểm tra port noVNC còn trống trước khi start
+    check_port_free "$NOVNC_PORT" "noVNC"
 
     # Chạy âm thầm (nền + log ra file), ghi pidfile để dừng lại khi cần
     nohup "$WEBSOCKIFY_BIN" --web "$NOVNC_WEB_ROOT" "$NOVNC_PORT" "127.0.0.1:$VNC_ACTUAL_PORT" >"$MNT/novnc.log" 2>&1 &
