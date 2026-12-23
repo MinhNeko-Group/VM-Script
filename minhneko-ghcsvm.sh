@@ -13,7 +13,7 @@
 #   4. Cài OVMF và copy firmware vào /mnt
 #   5. Chọn cấu hình VM: 1) 2vCPU|7GB|450GB  2) 4vCPU|15GB|450GB
 #   6. Tối ưu RAM trên GHCS (best-effort, không làm dừng script nếu lỗi)
-#   7. Khởi chạy VM bằng KVM/QEMU (Virtio GPU + card mạng virtio-net-pci)
+#   7. Khởi chạy VM bằng KVM/QEMU (ổ NVMe, Virtio GPU + card mạng virtio-net-pci)
 #   8. Tải/chạy noVNC latest âm thầm: noVNC port 6080 -> VNC port 5900 (display :0)
 #
 # noVNC: luôn dùng bản LATEST từ GitHub (tự lấy tag mới nhất qua redirect
@@ -69,6 +69,12 @@
 #   - Port VNC/RDP/noVNC bị chiếm thì tự kill tiến trình giữ port (kill thường rồi
 #     kill -9 nếu cần, kiểm tra lại port trống) thay vì dừng script; tự bảo vệ không
 #     kill chính script, tiến trình cha hay PID 1
+#   - Thêm ổ đĩa NVMe vào lệnh QEMU: -drive file=...,format=raw,if=none,id=nvme0
+#     kèm -device nvme,drive=nvme0,serial=minhneko (VM_DISK_TYPE=virtio để quay lại
+#     virtio-blk); QEMU lỗi thì gợi ý thử lại bằng VM_DISK_TYPE=virtio
+#   - Kiểm tra tiến trình bằng sudo khi chạy không phải root (tránh bỏ sót tiến
+#     trình của root trong ss/fuser/pgrep/ps), stop_old_processes không kill
+#     script/tiến trình cha/PID 1, noVNC báo cảnh báo nếu không nghe port sau 5s
 #   - pattern pgrep của cpulimit thêm ranh giới số để không khớp nhầm PID khác,
 #     python tìm ổ đĩa bỏ qua disk đã có partition được mount, và cảnh báo khi
 #     disk.img Raw hiện tại thuộc OS khác với lựa chọn lần này
@@ -80,6 +86,7 @@ NOVNC_PORT="${NOVNC_PORT:-6080}"   # Port noVNC (mặc định 6080)
 VNC_PORT="${VNC_PORT:-0}"          # 0 = display :0 (port 5900). Nếu >= 1000 thì hiểu là port thật, vd 5900
 RDP_HOST_PORT="${RDP_HOST_PORT:-3389}" # Port RDP phía host (forward vào VM:3389). Đổi nếu 3389 đã bị chiếm
 VM_GPU="${VM_GPU:-virtio}"         # virtio (mặc định) hoặc std nếu guest không có driver virtio-gpu
+VM_DISK_TYPE="${VM_DISK_TYPE:-nvme}" # nvme (mặc định) hoặc virtio nếu guest thiếu driver nvme
 DISK_SIZE_GB="${DISK_SIZE_GB:-450}" # Dung lượng disk VM sau khi resize
 VM_UUID="${VM_UUID:-e47ddb84-fb4d-46f9-b531-14bb15156336}"
 MNT="/mnt"                          # Mọi thứ đều bỏ vào /mnt
@@ -127,6 +134,17 @@ pid_alive() {
     [ -n "${1:-}" ] && [ -d "/proc/$1" ]
 }
 
+# Chạy lệnh "nhìn tiến trình" (ss/ps/pgrep...): khi không phải root thì chạy bằng
+# sudo để nhìn thấy PID của tiến trình thuộc root (vd QEMU/websockify chạy sudo),
+# tránh bỏ sót tiến trình giữ port. Trả output + giữ nguyên mã thoát của lệnh.
+run_priv() {
+    if [ "$(id -u)" -ne 0 ] && [ "${#SUDO[@]}" -gt 0 ]; then
+        "${SUDO[@]}" "$@"
+    else
+        "$@"
+    fi
+}
+
 # Đọc từ terminal kể cả khi script được chạy bằng curl | bash
 if { : </dev/tty; } 2>/dev/null; then
     TTY=/dev/tty
@@ -160,6 +178,10 @@ fi
 case "$VM_GPU" in
     virtio|std) ;;
     *) echo "Lỗi: VM_GPU chỉ nhận 'virtio' hoặc 'std' (hiện tại: $VM_GPU)"; exit 1 ;;
+esac
+case "$VM_DISK_TYPE" in
+    nvme|virtio) ;;
+    *) echo "Lỗi: VM_DISK_TYPE chỉ nhận 'nvme' hoặc 'virtio' (hiện tại: $VM_DISK_TYPE)"; exit 1 ;;
 esac
 
 # Tính VNC display/port thực tế từ VNC_PORT
@@ -199,6 +221,7 @@ fi
 echo "=============================="
 echo "  MinhNeko GHCS VM"
 echo "  NOVNC_PORT=$NOVNC_PORT | VNC_PORT=$VNC_PORT (display :$VNC_DISPLAY -> port $VNC_ACTUAL_PORT) | RDP host=$RDP_HOST_PORT"
+echo "  Ổ đĩa VM    : $VM_DISK_TYPE | GPU: $VM_GPU"
 if [ -n "$NOVNC_VERSION" ]; then
     echo "  noVNC       : $NOVNC_VERSION (đã ghim)"
 else
@@ -292,7 +315,7 @@ sys.exit(1)
     fi
 
     # Fallback: cách awk như bạn nhập (chỉ dùng khi không có python3/lsblk JSON)
-    lsblk -b --output NAME,SIZE,MOUNTPOINT 2>/dev/null | awk '$2 > 500000000000 && $3 == "" {print $1}' | head -n 1
+    run_priv lsblk -b --output NAME,SIZE,MOUNTPOINT 2>/dev/null | awk '$2 > 500000000000 && $3 == "" {print $1}' | head -n 1
 }
 
 mount_large_disk() {
@@ -697,7 +720,7 @@ optimize_ram_ghcs() {
     # Dùng pkill theo tên tiến trình (không -f) để tránh bắn nhầm tiến trình khác
     # chỉ tình cờ chứa chuỗi này trong dòng lệnh của nó.
     for proc in tracker-miner-fs-3 tracker-extract gnome-software evolution-alarm-notify; do
-        pkill -x "$proc" >/dev/null 2>&1 || pkill "$proc" >/dev/null 2>&1 || true
+        run_priv pkill -x "$proc" >/dev/null 2>&1 || run_priv pkill "$proc" >/dev/null 2>&1 || true
     done
 
     # Xoá page cache (cần quyền root, bỏ qua nếu không được)
@@ -712,12 +735,21 @@ optimize_ram_ghcs() {
 # 7. Khởi chạy VM với KVM (Virtio GPU + card mạng virtio-net-pci)
 # =====================================================================
 stop_old_processes() {
+    local self_pid="$$" parent_pid=""
+    parent_pid=$(run_priv ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ' || true)
     for pidfile in "$QEMU_PIDFILE" "$NOVNC_PIDFILE" "$CPULIMIT_PIDFILE"; do
         [ -f "$pidfile" ] || continue
         old_pid=$(cat "$pidfile" 2>/dev/null || true)
         case "$old_pid" in
             ''|*[!0-9]*) rm -f "$pidfile" || true; continue ;;
         esac
+        # Tự bảo vệ: pidfile hỏng/lạc có thể chứa PID của chính script, tiến trình
+        # cha hoặc PID 1 -> tuyệt đối không kill các PID này
+        if [ "$old_pid" = "1" ] || [ "$old_pid" = "$self_pid" ] || { [ -n "$parent_pid" ] && [ "$old_pid" = "$parent_pid" ]; }; then
+            echo "[*] Bỏ qua PID $old_pid trong $pidfile vì đó là script/tiến trình cha/PID 1."
+            rm -f "$pidfile" || true
+            continue
+        fi
         if pid_alive "$old_pid"; then
             echo "[*] Đang tắt tiến trình cũ PID $old_pid ($pidfile)..."
             "${SUDO[@]}" kill "$old_pid" >/dev/null 2>&1 || true
@@ -740,13 +772,11 @@ stop_old_processes() {
 port_listener_pids() {
     local port="$1" pids=""
     if command -v ss >/dev/null 2>&1; then
-        pids=$(ss -tlnp 2>/dev/null | grep -E ":${port}([[:space:]]|$)" | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -un | tr '\n' ' ')
-        if [ -z "$pids" ] && [ "${#SUDO[@]}" -gt 0 ] && ss -tln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"; then
-            pids=$("${SUDO[@]}" ss -tlnp 2>/dev/null | grep -E ":${port}([[:space:]]|$)" | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -un | tr '\n' ' ')
-        fi
+        # Chạy bằng sudo (run_priv) khi không phải root để thấy PID của tiến trình root
+        pids=$(run_priv ss -tlnp 2>/dev/null | grep -E ":${port}([[:space:]]|$)" | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -un | tr '\n' ' ')
     fi
     if [ -z "$pids" ] && command -v fuser >/dev/null 2>&1; then
-        pids=$(fuser -n tcp "$port" 2>/dev/null | tr '\n' ' ')
+        pids=$(run_priv fuser -n tcp "$port" 2>/dev/null | tr '\n' ' ')
     fi
     printf '%s' "$pids"
 }
@@ -758,7 +788,7 @@ port_listener_pids() {
 # thì mới báo lỗi rõ ràng và dừng, thay vì để QEMU/websockify lỗi bind khó hiểu.
 ensure_port_free() {
     local port="$1" label="$2" pids="" pid="" self_pid="$$" parent_pid="" comm=""
-    parent_pid=$(ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ' || true)
+    parent_pid=$(run_priv ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ' || true)
 
     if ! command -v ss >/dev/null 2>&1 && ! command -v fuser >/dev/null 2>&1; then
         echo "[*] Cảnh báo: không có ss/fuser để kiểm tra port $port ($label), bỏ qua bước giải phóng port."
@@ -783,7 +813,7 @@ ensure_port_free() {
     if [ -z "$pids" ]; then
         # Port vẫn đang nghe nhưng không lấy được PID (thiếu quyền) -> báo rõ thay vì
         # lặng lẽ đi tiếp rồi lỗi bind ở bước start QEMU/websockify
-        if command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"; then
+        if command -v ss >/dev/null 2>&1 && run_priv ss -tln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"; then
             echo "Lỗi: port $port ($label) đang bị chiếm nhưng không xác định được PID của tiến trình giữ port."
             echo "     Hãy chạy script bằng sudo/root để có quyền kill, hoặc tắt tiến trình đang giữ port rồi chạy lại."
             exit 1
@@ -793,7 +823,7 @@ ensure_port_free() {
 
     echo "[*] Port $port ($label) đang bị chiếm bởi PID:$pids Đang kill để giải phóng..."
     for pid in $pids; do
-        comm=$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+        comm=$(run_priv ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ' || true)
         echo "[*]   Kill PID $pid (${comm:-không rõ tên}, port $port, $label)..."
         "${SUDO[@]}" kill "$pid" >/dev/null 2>&1 || true
     done
@@ -861,6 +891,23 @@ start_vm() {
         )
     fi
 
+    # Tham số ổ đĩa: NVMe (mặc định) hoặc virtio-blk.
+    # NVMe: gắn drive dạng if=none,id=nvme0 rồi thêm controller nvme (serial cố định
+    # để guest nhận diện ổn định). VM_DISK_TYPE=virtio để quay lại virtio-blk cũ.
+    DISK_ARGS=()
+    if [ "$VM_DISK_TYPE" = "nvme" ]; then
+        DISK_ARGS=(
+            -drive "file=$DISK_IMG,format=raw,if=none,id=nvme0,cache=writeback"
+            -device "nvme,drive=nvme0,serial=minhneko"
+        )
+        echo "[7/8] Ổ đĩa: NVMe (drive nvme0, serial=minhneko)"
+    else
+        DISK_ARGS=(
+            -drive "file=$DISK_IMG,format=raw,if=virtio,cache=writeback"
+        )
+        echo "[7/8] Ổ đĩa: virtio-blk (VM_DISK_TYPE=virtio)"
+    fi
+
     # Tham số GPU: virtio-gpu-pci (mặc định) hoặc VGA std nếu guest thiếu driver virtio-gpu
     GPU_ARGS=()
     if [ "$VM_GPU" = "virtio" ]; then
@@ -890,7 +937,7 @@ start_vm() {
         -device virtio-net-pci,netdev=n0 \
         -netdev "user,id=n0,hostfwd=tcp::${RDP_HOST_PORT}-:3389" \
         -boot order=c \
-        -drive "file=$DISK_IMG,format=raw,if=virtio,cache=writeback" \
+        "${DISK_ARGS[@]}" \
         "${OVMF_ARGS[@]}" \
         -uuid "$VM_UUID" \
         -vnc "127.0.0.1:$VNC_DISPLAY" \
@@ -900,7 +947,10 @@ start_vm() {
     if [ $? -ne 0 ]; then
         echo "Lỗi: QEMU không khởi động được. Kiểm tra log và file disk (script luôn chạy KVM, không dùng TCG)."
         echo "     Thử chạy thủ công để xem lỗi đầy đủ:"
-        echo "     $QEMU_BIN -machine q35,usb=on,accel=$ACCEL -cpu $CPU_MODEL -m $VM_RAM -drive file=$DISK_IMG,format=raw,if=virtio -vnc 127.0.0.1:$VNC_DISPLAY -display none"
+        echo "     $QEMU_BIN -machine q35,usb=on,accel=$ACCEL -cpu $CPU_MODEL -m $VM_RAM -drive file=$DISK_IMG,format=raw,if=none,id=nvme0 -device nvme,drive=nvme0,serial=minhneko -vnc 127.0.0.1:$VNC_DISPLAY -display none"
+        if [ "$VM_DISK_TYPE" = "nvme" ]; then
+            echo "     Nếu lỗi liên quan ổ đĩa NVMe, thử lại bằng virtio-blk: VM_DISK_TYPE=virtio bash minhneko-ghcsvm.sh"
+        fi
         exit 1
     fi
 
@@ -923,11 +973,9 @@ start_vm() {
         sleep 1
         CPULIMIT_PID=""
         if command -v pgrep >/dev/null 2>&1; then
-            # Thêm ranh giới số sau PID để không khớp nhầm "-p 1234" khi tìm "-p 123"
-            CPULIMIT_PID=$(pgrep -n -f "cpulimit.*-p ${VM_PID}([[:space:]]|$)" 2>/dev/null || true)
-            if [ -z "$CPULIMIT_PID" ]; then
-                CPULIMIT_PID=$("${SUDO[@]}" pgrep -n -f "cpulimit.*-p ${VM_PID}([[:space:]]|$)" 2>/dev/null || true)
-            fi
+            # Thêm ranh giới số sau PID để không khớp nhầm "-p 1234" khi tìm "-p 123".
+            # Chạy bằng sudo (run_priv) vì cpulimit chạy bằng sudo, pgrep thường không thấy.
+            CPULIMIT_PID=$(run_priv pgrep -n -f "cpulimit.*-p ${VM_PID}([[:space:]]|$)" 2>/dev/null || true)
         fi
         if [ -n "$CPULIMIT_PID" ] && pid_alive "$CPULIMIT_PID"; then
             echo "$CPULIMIT_PID" >"$CPULIMIT_PIDFILE"
@@ -943,14 +991,14 @@ start_vm() {
     # Đợi VNC port sẵn sàng (tối đa ~10 giây)
     for _ in $(seq 1 20); do
         if command -v ss >/dev/null 2>&1; then
-            ss -tln 2>/dev/null | grep -q ":$VNC_ACTUAL_PORT " && break
+            run_priv ss -tln 2>/dev/null | grep -q ":$VNC_ACTUAL_PORT " && break
         else
             break
         fi
         sleep 0.5
     done
     if command -v ss >/dev/null 2>&1; then
-        if ss -tln 2>/dev/null | grep -q ":$VNC_ACTUAL_PORT "; then
+        if run_priv ss -tln 2>/dev/null | grep -q ":$VNC_ACTUAL_PORT "; then
             echo "[7/8] VNC đang nghe trên port $VNC_ACTUAL_PORT (display :$VNC_DISPLAY, chỉ localhost)"
         else
             echo "[7/8] Cảnh báo: chưa thấy VNC port $VNC_ACTUAL_PORT sau 10s. Kiểm tra log $VM_CONSOLE_LOG"
@@ -1102,17 +1150,26 @@ start_novnc() {
         cat "$MNT/novnc.log" 2>/dev/null || true
         exit 1
     fi
-    # Đợi thêm một nhịp và xác nhận port noVNC đã nghe thật
+    # Đợi thêm một nhịp và xác nhận port noVNC đã nghe thật (tối đa ~5 giây)
+    novnc_listening=0
     for _ in $(seq 1 10); do
         if command -v ss >/dev/null 2>&1; then
-            ss -tln 2>/dev/null | grep -q ":$NOVNC_PORT " && break
+            if run_priv ss -tln 2>/dev/null | grep -q ":$NOVNC_PORT "; then
+                novnc_listening=1
+                break
+            fi
         else
+            novnc_listening=1
             break
         fi
         sleep 0.5
     done
     echo "[8/8] noVNC $NOVNC_VERSION đang chạy âm thầm, PID=$NOVNC_PID, web root: $NOVNC_WEB_ROOT"
     echo "      Log noVNC: $MNT/novnc.log"
+    if [ "$novnc_listening" -ne 1 ]; then
+        echo "[8/8] Cảnh báo: tiến trình websockify còn sống nhưng chưa thấy port $NOVNC_PORT đang nghe sau 5s."
+        echo "      Kiểm tra log $MNT/novnc.log (có thể port bị chiếm bởi tiến trình khác hoặc websockify lỗi)."
+    fi
 }
 
 print_done() {
@@ -1121,7 +1178,8 @@ print_done() {
     echo "  HOÀN TẤT - VM ĐÃ ĐƯỢC KHỞI ĐỘNG"
     echo "=============================="
     echo "  Cấu hình VM : ${VM_VCPU}vCPU | ${VM_RAM} RAM | ${DISK_SIZE_GB}GB Disk ($DISK_IMG)"
-    echo "  Disk file   : $DISK_IMG (Raw)"
+    echo "  Disk file   : $DISK_IMG (Raw, $VM_DISK_TYPE)"
+    echo "  Ổ đĩa VM    : $VM_DISK_TYPE (VM_DISK_TYPE=nvme|virtio để đổi)"
     echo "  noVNC       : http://localhost:$NOVNC_PORT/vnc.html   (mở port $NOVNC_PORT trên GHCS nếu cần) - bản $NOVNC_VERSION"
     echo "  VNC trực tiếp: localhost:$VNC_ACTUAL_PORT (display :$VNC_DISPLAY)"
     echo "  RDP forward : localhost:$RDP_HOST_PORT -> VM:3389 (user-mode networking)"
