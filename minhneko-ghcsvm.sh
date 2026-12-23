@@ -69,6 +69,15 @@
 #   - Port VNC/RDP/noVNC bị chiếm thì tự kill tiến trình giữ port (kill thường rồi
 #     kill -9 nếu cần, kiểm tra lại port trống) thay vì dừng script; tự bảo vệ không
 #     kill chính script, tiến trình cha hay PID 1
+#   - FAST_RUN (mặc định 1): package đã đủ thì bỏ qua apt update/install, /mnt đã
+#     mount thì dùng luôn, disk.img Raw hoàn chỉnh thì bỏ qua menu chọn OS/tải/
+#     convert, OVMF đã có trong /mnt và cấu hình VM đã lưu (/mnt/.vm-spec) thì dùng
+#     luôn -> chạy QEMU ngay. FAST_RUN=0 để quay lại luồng đầy đủ, FORCE_APT=1 để
+#     ép chạy lại apt, VM_SPEC=1|2 để chọn cấu hình mà không cần menu
+#   - Bảo mật: /mnt chmod 700 thay vì 777, hostfwd RDP và noVNC chỉ nghe 127.0.0.1
+#     (NOVNC_BIND=0.0.0.0 nếu cần mở ra ngoài, sẽ có cảnh báo vì noVNC không có xác
+#     thực), giải nén noVNC bằng --no-same-owner --no-same-permissions, pip fallback
+#     chỉ cài --user thay vì --break-system-packages
 #   - Thêm ổ đĩa NVMe vào lệnh QEMU: -drive file=...,format=raw,if=none,id=nvme0
 #     kèm -device nvme,drive=nvme0,serial=minhneko (VM_DISK_TYPE=virtio để quay lại
 #     virtio-blk); QEMU lỗi thì gợi ý thử lại bằng VM_DISK_TYPE=virtio
@@ -87,6 +96,10 @@ VNC_PORT="${VNC_PORT:-0}"          # 0 = display :0 (port 5900). Nếu >= 1000 t
 RDP_HOST_PORT="${RDP_HOST_PORT:-3389}" # Port RDP phía host (forward vào VM:3389). Đổi nếu 3389 đã bị chiếm
 VM_GPU="${VM_GPU:-virtio}"         # virtio (mặc định) hoặc std nếu guest không có driver virtio-gpu
 VM_DISK_TYPE="${VM_DISK_TYPE:-nvme}" # nvme (mặc định) hoặc virtio nếu guest thiếu driver nvme
+FAST_RUN="${FAST_RUN:-1}"           # 1 = chạy nhanh khi đã đủ điều kiện (bỏ qua apt/menu/tải lại); 0 = chạy đầy đủ như cũ
+FORCE_APT="${FORCE_APT:-0}"         # 1 = ép apt update/install kể cả khi package đã đủ
+VM_SPEC="${VM_SPEC:-}"              # 1 hoặc 2 để chọn cấu hình VM mà không cần menu (2vCPU/7GB hoặc 4vCPU/15GB)
+NOVNC_BIND="${NOVNC_BIND:-127.0.0.1}" # Địa chỉ websockify lắng nghe; mặc định chỉ localhost
 DISK_SIZE_GB="${DISK_SIZE_GB:-450}" # Dung lượng disk VM sau khi resize
 VM_UUID="${VM_UUID:-e47ddb84-fb4d-46f9-b531-14bb15156336}"
 MNT="/mnt"                          # Mọi thứ đều bỏ vào /mnt
@@ -100,6 +113,7 @@ QEMU_PIDFILE="$MNT/qemu.pid"
 NOVNC_PIDFILE="$MNT/novnc.pid"
 CPULIMIT_PIDFILE="$MNT/cpulimit.pid"
 VM_CONSOLE_LOG="$MNT/vm-console.log"
+VM_SPEC_FILE="$MNT/.vm-spec"        # Cấu hình VM đã chọn ở lần chạy trước (để FAST_RUN dùng lại)
 
 UBUNTU_2204_URL="https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-7.3.0-qemu-20261213/ubuntu-22.04-server-minhneko-cloud-amd64.img"
 UBUNTU_2404_URL="https://github.com/MinhNeko-Group/linux/releases/download/cloud-amd64-7.3.0-qemu-20261213/ubuntu-24.04-server-minhneko-cloud-amd64.img"
@@ -183,6 +197,18 @@ case "$VM_DISK_TYPE" in
     nvme|virtio) ;;
     *) echo "Lỗi: VM_DISK_TYPE chỉ nhận 'nvme' hoặc 'virtio' (hiện tại: $VM_DISK_TYPE)"; exit 1 ;;
 esac
+case "$FAST_RUN" in
+    0|1) ;;
+    *) echo "Lỗi: FAST_RUN chỉ nhận 0 hoặc 1 (hiện tại: $FAST_RUN)"; exit 1 ;;
+esac
+case "$VM_SPEC" in
+    ''|1|2) ;;
+    *) echo "Lỗi: VM_SPEC chỉ nhận 1 hoặc 2 (hiện tại: $VM_SPEC)"; exit 1 ;;
+esac
+case "$NOVNC_BIND" in
+    127.0.0.1|0.0.0.0) ;;
+    *) echo "Lỗi: NOVNC_BIND chỉ nhận 127.0.0.1 hoặc 0.0.0.0 (hiện tại: $NOVNC_BIND)"; exit 1 ;;
+esac
 
 # Tính VNC display/port thực tế từ VNC_PORT
 if [ "$VNC_PORT" -ge 1000 ]; then
@@ -222,6 +248,7 @@ echo "=============================="
 echo "  MinhNeko GHCS VM"
 echo "  NOVNC_PORT=$NOVNC_PORT | VNC_PORT=$VNC_PORT (display :$VNC_DISPLAY -> port $VNC_ACTUAL_PORT) | RDP host=$RDP_HOST_PORT"
 echo "  Ổ đĩa VM    : $VM_DISK_TYPE | GPU: $VM_GPU"
+echo "  Chạy nhanh  : FAST_RUN=$FAST_RUN (1 = đủ điều kiện thì bỏ qua apt/menu/tải, chạy QEMU ngay)"
 if [ -n "$NOVNC_VERSION" ]; then
     echo "  noVNC       : $NOVNC_VERSION (đã ghim)"
 else
@@ -232,7 +259,26 @@ echo "=============================="
 # =====================================================================
 # 1. Cập nhật hệ thống và cài đặt gói cần thiết
 # =====================================================================
+# Kiểm tra nhanh mọi công cụ cần thiết đã có hay chưa (để FAST_RUN bỏ qua apt)
+packages_installed() {
+    local cmd="" p="" ovmf_found=0
+    for cmd in qemu-system-x86_64 qemu-img cpulimit python3 pip3 tar websockify ss fuser ps unzip; do
+        command -v "$cmd" >/dev/null 2>&1 || return 1
+    done
+    command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 || return 1
+    for p in /usr/share/OVMF/OVMF_CODE.fd /usr/share/OVMF/OVMF_VARS.fd /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF_CODE.fd /usr/share/qemu/OVMF.fd; do
+        if [ -f "$p" ]; then ovmf_found=1; break; fi
+    done
+    [ "$ovmf_found" -eq 1 ]
+}
+
 install_packages() {
+    # FAST_RUN: đã đủ package thì bỏ qua apt update/install để chạy QEMU ngay.
+    # Đặt FORCE_APT=1 (hoặc FAST_RUN=0) để cài lại từ đầu.
+    if [ "$FAST_RUN" = "1" ] && [ "$FORCE_APT" != "1" ] && packages_installed; then
+        echo "[1/8] FAST_RUN: package đã đủ, bỏ qua apt update/install."
+        return 0
+    fi
     echo "[1/8] Đang cập nhật hệ thống..."
     "${SUDO[@]}" apt update
     if [ $? -ne 0 ]; then
@@ -363,7 +409,22 @@ mount_large_disk() {
 # Đảm bảo thư mục /mnt ghi/được đọc bởi user đang chạy QEMU (QEMU chạy bằng SUDO ở bước 7,
 # nhưng file tải/convert ở các bước trước có thể thuộc user khác -> chmod 777 để tránh lỗi quyền)
 ensure_mnt_writable() {
-    "${SUDO[@]}" chmod 777 "$MNT" 2>/dev/null || true
+    local owner="${SUDO_USER:-$(id -un)}"
+    # Bảo mật: KHÔNG chmod 777 vô điều kiện. Chown /mnt cho user chạy script rồi
+    # chmod 700: user sở hữu ghi được, QEMU/cpulimit chạy bằng sudo (root) vẫn
+    # đọc/ghi được nhờ quyền root. Filesystem không hỗ trợ chown (ntfs/exfat)
+    # thì mới fallback 777 kèm cảnh báo để script vẫn chạy được.
+    if [ "$(id -u)" -eq 0 ]; then
+        "${SUDO[@]}" chmod 700 "$MNT" 2>/dev/null || true
+        return 0
+    fi
+    "${SUDO[@]}" chown "$owner" "$MNT" >/dev/null 2>&1 || true
+    "${SUDO[@]}" chmod 700 "$MNT" >/dev/null 2>&1 || true
+    if [ ! -w "$MNT" ]; then
+        echo "[*] Cảnh báo bảo mật: không đặt được quyền 700 an toàn cho $MNT (filesystem có thể không hỗ trợ chown)."
+        echo "    Đang fallback chmod 777 để script chạy tiếp được trên filesystem này."
+        "${SUDO[@]}" chmod 777 "$MNT" >/dev/null 2>&1 || true
+    fi
 }
 
 # =====================================================================
@@ -390,9 +451,9 @@ download_image() {
 
     if command -v wget >/dev/null 2>&1; then
         if [ "$resume" = "1" ]; then
-            wget -c --show-progress -O "$dest" "$url"
+            wget -c --tries=3 --waitretry=2 --timeout=30 --show-progress -O "$dest" "$url"
         else
-            wget --show-progress -O "$dest" "$url"
+            wget --tries=3 --waitretry=2 --timeout=30 --show-progress -O "$dest" "$url"
         fi
         dl_rc=$?
         # wget -c lên file đã tải đủ có thể bị server trả 416 và báo lỗi (exit 8);
@@ -485,37 +546,70 @@ convert_disk_img() {
 }
 
 choose_and_download_os() {
-    echo "[3/8] Chọn một trong số hệ điều hành dưới đây (tôi sẽ update dần dần những hệ điều hành khác):"
-    echo "1. Ubuntu 22.04 LTS"
-    echo "2. Ubuntu 24.04 LTS"
+    local preselected_url="" prev_src=""
 
-    os_choice=""
-    attempts=0
-    while true; do
-        attempts=$((attempts + 1))
-        if [ "$attempts" -gt 10 ]; then
-            echo "Lỗi: nhập lựa chọn quá 10 lần (hoặc hết input từ terminal). Vui lòng chạy lại script."
-            exit 1
+    # FAST_RUN: disk.img đã là Raw hoàn chỉnh -> bỏ qua chọn OS, tải và convert,
+    # chạy QEMU ngay. Muốn đổi OS: xoá disk.img rồi chạy lại, hoặc FAST_RUN=0.
+    if [ "$FAST_RUN" = "1" ] && [ -f "$DISK_IMG" ] && [ -s "$DISK_IMG" ]; then
+        local _fmt="" _bytes=0
+        _fmt=$(detect_image_format "$DISK_IMG")
+        _bytes=$(stat -c%s "$DISK_IMG" 2>/dev/null || echo 0)
+        if [ "$_fmt" = "raw" ] && [ "$_bytes" -gt 1073741824 ]; then
+            echo "[3/8] FAST_RUN: đã có $DISK_IMG (Raw hoàn chỉnh), bỏ qua chọn OS/tải/convert để chạy QEMU ngay."
+            echo "      Muốn tải lại OS khác: xoá $DISK_IMG rồi chạy lại, hoặc FAST_RUN=0 bash minhneko-ghcsvm.sh"
+            if [ -f "$MNT/disk.qcow2" ]; then
+                echo "[3/8] Xoá file cũ $MNT/disk.qcow2 không còn cần thiết (đã có $DISK_IMG)..."
+                rm -f "$MNT/disk.qcow2" || true
+            fi
+            resize_disk
+            return 0
         fi
-        read -r -p "Nhập lựa chọn (1/2): " os_choice <"$TTY" || os_choice="${os_choice:-}"
-        # Chấp nhận cả "1." / " 1 " do người dùng gõ thừa dấu cách
-        os_choice=$(printf '%s' "$os_choice" | tr -d ' \r\t.')
-        case "$os_choice" in
-            1|2) break ;;
-            *) echo "Lựa chọn không hợp lệ. Vui lòng nhập 1 hoặc 2." ;;
-        esac
-    done
+    fi
 
-    case "$os_choice" in
-        1)
-            echo "Đã chọn Ubuntu 22.04 LTS"
-            IMAGE_URL="$UBUNTU_2204_URL"
-            ;;
-        2)
-            echo "Đã chọn Ubuntu 24.04 LTS"
-            IMAGE_URL="$UBUNTU_2404_URL"
-            ;;
-    esac
+    # FAST_RUN + còn file QCOW2 tải dở: dùng lại URL đã lưu thay vì hỏi chọn OS
+    if [ "$FAST_RUN" = "1" ] && [ -f "$DISK_SOURCE_FILE" ]; then
+        prev_src=$(cat "$DISK_SOURCE_FILE" 2>/dev/null || true)
+        case "$prev_src" in
+            "$UBUNTU_2204_URL"|"$UBUNTU_2404_URL") preselected_url="$prev_src" ;;
+        esac
+    fi
+
+    if [ -n "$preselected_url" ]; then
+        IMAGE_URL="$preselected_url"
+        echo "[3/8] FAST_RUN: dùng lại image đã chọn trước đây, bỏ qua menu chọn OS."
+    else
+        echo "[3/8] Chọn một trong số hệ điều hành dưới đây (tôi sẽ update dần dần những hệ điều hành khác):"
+        echo "1. Ubuntu 22.04 LTS"
+        echo "2. Ubuntu 24.04 LTS"
+
+        os_choice=""
+        attempts=0
+        while true; do
+            attempts=$((attempts + 1))
+            if [ "$attempts" -gt 10 ]; then
+                echo "Lỗi: nhập lựa chọn quá 10 lần (hoặc hết input từ terminal). Vui lòng chạy lại script."
+                exit 1
+            fi
+            read -r -p "Nhập lựa chọn (1/2): " os_choice <"$TTY" || os_choice="${os_choice:-}"
+            # Chấp nhận cả "1." / " 1 " do người dùng gõ thừa dấu cách
+            os_choice=$(printf '%s' "$os_choice" | tr -d ' \r\t.')
+            case "$os_choice" in
+                1|2) break ;;
+                *) echo "Lựa chọn không hợp lệ. Vui lòng nhập 1 hoặc 2." ;;
+            esac
+        done
+
+        case "$os_choice" in
+            1)
+                echo "Đã chọn Ubuntu 22.04 LTS"
+                IMAGE_URL="$UBUNTU_2204_URL"
+                ;;
+            2)
+                echo "Đã chọn Ubuntu 24.04 LTS"
+                IMAGE_URL="$UBUNTU_2404_URL"
+                ;;
+        esac
+    fi
 
     # Tự động đổi tên file tải của bản cũ (disk.qcow2) sang disk.img nếu còn sót
     if [ -f "$MNT/disk.qcow2" ]; then
@@ -620,6 +714,20 @@ OVMF_MODE=""   # "split" (CODE/VARS) hoặc "single" (OVMF.fd đơn)
 setup_ovmf() {
     echo "[4/8] Đang cài đặt OVMF và copy firmware vào /mnt..."
 
+    # FAST_RUN: firmware đã copy sẵn trong /mnt -> dùng luôn, khỏi copy lại
+    if [ "$FAST_RUN" = "1" ]; then
+        if [ -f "$OVMF_CODE_DST" ] && [ -s "$OVMF_CODE_DST" ] && [ -f "$OVMF_VARS_DST" ] && [ -s "$OVMF_VARS_DST" ]; then
+            OVMF_MODE="split"
+            echo "[4/8] FAST_RUN: đã có OVMF split trong /mnt, bỏ qua copy."
+            return 0
+        fi
+        if [ -f "$OVMF_SINGLE_DST" ] && [ -s "$OVMF_SINGLE_DST" ]; then
+            OVMF_MODE="single"
+            echo "[4/8] FAST_RUN: đã có OVMF đơn trong /mnt, bỏ qua copy."
+            return 0
+        fi
+    fi
+
     code_src=""
     vars_src=""
     single_src=""
@@ -667,7 +775,37 @@ setup_ovmf() {
 VM_VCPU=""
 VM_CORES=""
 VM_RAM=""
+apply_vm_spec() {
+    case "$1" in
+        1) VM_VCPU=2; VM_CORES=2; VM_RAM="7G" ;;
+        2) VM_VCPU=4; VM_CORES=4; VM_RAM="15G" ;;
+        *) return 1 ;;
+    esac
+}
+
 choose_vm_spec() {
+    # Thứ tự ưu tiên: VM_SPEC=1|2 (biến môi trường) -> cấu hình đã lưu ở lần chạy
+    # trước (FAST_RUN) -> hỏi người dùng rồi lưu lại. Nhờ vậy lần chạy lại đủ điều
+    # kiện sẽ không dừng ở menu mà chạy QEMU ngay.
+    if [ -n "$VM_SPEC" ]; then
+        apply_vm_spec "$VM_SPEC"
+        echo "[5/8] Dùng cấu hình VM_SPEC=$VM_SPEC (bỏ qua menu): ${VM_VCPU}vCPU | ${VM_RAM} RAM | ${DISK_SIZE_GB}GB Disk"
+        printf '%s' "$VM_SPEC" >"$VM_SPEC_FILE" 2>/dev/null || true
+        return 0
+    fi
+    if [ "$FAST_RUN" = "1" ] && [ -f "$VM_SPEC_FILE" ]; then
+        local saved_spec=""
+        saved_spec=$(cat "$VM_SPEC_FILE" 2>/dev/null | tr -d ' \r\n\t')
+        case "$saved_spec" in
+            1|2)
+                apply_vm_spec "$saved_spec"
+                echo "[5/8] FAST_RUN: dùng cấu hình đã lưu (${VM_VCPU}vCPU | ${VM_RAM} RAM | ${DISK_SIZE_GB}GB Disk), bỏ qua menu."
+                echo "      Muốn chọn lại: xoá $VM_SPEC_FILE hoặc chạy FAST_RUN=0."
+                return 0
+                ;;
+        esac
+    fi
+
     echo "[5/8] Chọn cấu hình VM:"
     echo "1. 2vCPU | 7GB RAM | 450GB Disk"
     echo "2. 4vCPU | 15GB RAM | 450GB Disk"
@@ -688,16 +826,13 @@ choose_vm_spec() {
         esac
     done
 
+    apply_vm_spec "$spec_choice"
     case "$spec_choice" in
-        1)
-            VM_VCPU=2; VM_CORES=2; VM_RAM="7G"
-            echo "Đã chọn: 2vCPU | 7GB RAM | 450GB Disk"
-            ;;
-        2)
-            VM_VCPU=4; VM_CORES=4; VM_RAM="15G"
-            echo "Đã chọn: 4vCPU | 15GB RAM | 450GB Disk"
-            ;;
+        1) echo "Đã chọn: 2vCPU | 7GB RAM | 450GB Disk" ;;
+        2) echo "Đã chọn: 4vCPU | 15GB RAM | 450GB Disk" ;;
     esac
+    # Lưu lựa chọn để lần chạy sau FAST_RUN dùng lại, không hỏi menu nữa
+    printf '%s' "$spec_choice" >"$VM_SPEC_FILE" 2>/dev/null || true
 }
 
 # =====================================================================
@@ -735,7 +870,7 @@ optimize_ram_ghcs() {
 # 7. Khởi chạy VM với KVM (Virtio GPU + card mạng virtio-net-pci)
 # =====================================================================
 stop_old_processes() {
-    local self_pid="$$" parent_pid=""
+    local self_pid="$$" parent_pid="" old_pid="" pidfile=""
     parent_pid=$(run_priv ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ' || true)
     for pidfile in "$QEMU_PIDFILE" "$NOVNC_PIDFILE" "$CPULIMIT_PIDFILE"; do
         [ -f "$pidfile" ] || continue
@@ -787,7 +922,7 @@ port_listener_pids() {
 # Nếu port đang nghe mà không xác định được PID (thiếu quyền) hoặc kill không hiệu lực
 # thì mới báo lỗi rõ ràng và dừng, thay vì để QEMU/websockify lỗi bind khó hiểu.
 ensure_port_free() {
-    local port="$1" label="$2" pids="" pid="" self_pid="$$" parent_pid="" comm=""
+    local port="$1" label="$2" pids="" pid="" self_pid="$$" parent_pid="" comm="" filtered="" still=""
     parent_pid=$(run_priv ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ' || true)
 
     if ! command -v ss >/dev/null 2>&1 && ! command -v fuser >/dev/null 2>&1; then
@@ -935,7 +1070,7 @@ start_vm() {
         -device virtio-serial-pci \
         -device virtio-rng-pci \
         -device virtio-net-pci,netdev=n0 \
-        -netdev "user,id=n0,hostfwd=tcp::${RDP_HOST_PORT}-:3389" \
+        -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${RDP_HOST_PORT}-:3389" \
         -boot order=c \
         "${DISK_ARGS[@]}" \
         "${OVMF_ARGS[@]}" \
@@ -1080,7 +1215,7 @@ start_novnc() {
         rm -rf "$tmp_extract" 2>/dev/null || true
         mkdir -p "$tmp_extract" || true
         if command -v wget >/dev/null 2>&1; then
-            wget --show-progress -O "$tmp_tgz" "$NOVNC_TARBALL_URL"
+            wget --tries=3 --waitretry=2 --timeout=30 --show-progress -O "$tmp_tgz" "$NOVNC_TARBALL_URL"
         elif command -v curl >/dev/null 2>&1; then
             curl -L --fail -o "$tmp_tgz" "$NOVNC_TARBALL_URL"
         else
@@ -1091,7 +1226,8 @@ start_novnc() {
             echo "Lỗi: tải noVNC thất bại. Kiểm tra mạng rồi chạy lại."
             exit 1
         fi
-        tar -xzf "$tmp_tgz" -C "$tmp_extract" || {
+        # --no-same-owner/--no-same-permissions: tránh tarball lạ đặt setuid/owner nguy hiểm
+        tar --no-same-owner --no-same-permissions -xzf "$tmp_tgz" -C "$tmp_extract" || {
             echo "Lỗi: giải nén noVNC thất bại."
             exit 1
         }
@@ -1119,7 +1255,8 @@ start_novnc() {
     WEBSOCKIFY_BIN=$(command -v websockify || true)
     if [ -z "$WEBSOCKIFY_BIN" ]; then
         echo "[8/8] Chưa có websockify, đang cài bằng pip3..."
-        pip3 install --break-system-packages websockify >/dev/null 2>&1 || pip3 install websockify >/dev/null 2>&1 || true
+        # Bảo mật: chỉ cài cho user (--user), không phá hệ thống bằng --break-system-packages
+        pip3 install --user websockify >/dev/null 2>&1 || true
         WEBSOCKIFY_BIN=$(command -v websockify || true)
         if [ -z "$WEBSOCKIFY_BIN" ] && [ -x "$HOME/.local/bin/websockify" ]; then
             WEBSOCKIFY_BIN="$HOME/.local/bin/websockify"
@@ -1139,8 +1276,16 @@ start_novnc() {
     # Port noVNC bị chiếm thì kill tiến trình giữ port rồi mới start websockify
     ensure_port_free "$NOVNC_PORT" "noVNC"
 
-    # Chạy âm thầm (nền + log ra file), ghi pidfile để dừng lại khi cần
-    nohup "$WEBSOCKIFY_BIN" --web "$NOVNC_WEB_ROOT" "$NOVNC_PORT" "127.0.0.1:$VNC_ACTUAL_PORT" >"$MNT/novnc.log" 2>&1 &
+    if [ "$NOVNC_BIND" != "127.0.0.1" ]; then
+        echo "[8/8] Cảnh báo bảo mật: noVNC đang nghe trên $NOVNC_BIND:$NOVNC_PORT mà không có xác thực."
+        echo "      Bất kỳ ai truy cập được port này đều điều khiển được VM qua VNC. Chỉ dùng khi thực sự cần."
+    fi
+
+    # Chạy âm thầm (nền + log ra file), ghi pidfile để dừng lại khi cần.
+    # Mặc định chỉ nghe 127.0.0.1 (NOVNC_BIND): GHCS forward port vẫn vào được
+    # localhost, nhưng không lộ noVNC ra toàn bộ mạng. Đặt NOVNC_BIND=0.0.0.0
+    # nếu cần truy cập từ máy khác (đã cảnh báo ở trên).
+    nohup "$WEBSOCKIFY_BIN" --web "$NOVNC_WEB_ROOT" "${NOVNC_BIND}:$NOVNC_PORT" "127.0.0.1:$VNC_ACTUAL_PORT" >"$MNT/novnc.log" 2>&1 &
     echo $! >"$NOVNC_PIDFILE"
     sleep 1
 
@@ -1180,6 +1325,7 @@ print_done() {
     echo "  Cấu hình VM : ${VM_VCPU}vCPU | ${VM_RAM} RAM | ${DISK_SIZE_GB}GB Disk ($DISK_IMG)"
     echo "  Disk file   : $DISK_IMG (Raw, $VM_DISK_TYPE)"
     echo "  Ổ đĩa VM    : $VM_DISK_TYPE (VM_DISK_TYPE=nvme|virtio để đổi)"
+    echo "  noVNC bind  : $NOVNC_BIND:$NOVNC_PORT (127.0.0.1 = chỉ localhost, NOVNC_BIND=0.0.0.0 để mở ra ngoài)"
     echo "  noVNC       : http://localhost:$NOVNC_PORT/vnc.html   (mở port $NOVNC_PORT trên GHCS nếu cần) - bản $NOVNC_VERSION"
     echo "  VNC trực tiếp: localhost:$VNC_ACTUAL_PORT (display :$VNC_DISPLAY)"
     echo "  RDP forward : localhost:$RDP_HOST_PORT -> VM:3389 (user-mode networking)"
