@@ -38,8 +38,8 @@
 #   - Bỏ "+svm,+pae,+nx" khỏi -cpu: GHCS dùng Intel (không có SVM) và host đã có sẵn pae/nx
 #   - Thêm format=raw/if=virtio cho ổ đĩa, -pidfile và serial log để debug khi VM không lên
 #   - Detect định dạng image bằng qemu-img thay vì giả định luôn là qcow2
-#   - cpulimit không có flag "-m" (đó là của timeout): bỏ "-m", thêm "-b" để chạy nền
-#     ổn định, kiểm tra PID sống sau 1s (trước đây chỉ ghi pidfile mù)
+#   - cpulimit: dùng "-b -m -l 80 -p PID" (-m = --monitor-forks, hợp lệ) kèm kiểm tra
+#     PID sống sau 1s (trước đây chỉ ghi pidfile mù)
 #   - hostfwd 3389 trùng cổng nếu GHCS đã dùng: cho phép đổi bằng biến RDP_HOST_PORT
 #   - "-serial file:..." ghi đè log mỗi lần chạy: dùng -chardev file,...,logappend=on
 #     để nối tiếp log cũ thay vì ghi đè
@@ -66,8 +66,10 @@
 #     đổi lựa chọn OS thì tải lại từ đầu thay vì nối đuôi file cũ gây hỏng image
 #   - Luôn chạy KVM, không check /dev/kvm, không còn nhánh TCG (GHCS luôn có KVM):
 #     máy nào không có KVM sẽ báo lỗi rõ ràng ngay khi QEMU khởi động
-#   - Kiểm tra port VNC/RDP/noVNC có bị chiếm trước khi start để báo lỗi dễ hiểu,
-#     pattern pgrep của cpulimit thêm ranh giới số để không khớp nhầm PID khác,
+#   - Port VNC/RDP/noVNC bị chiếm thì tự kill tiến trình giữ port (kill thường rồi
+#     kill -9 nếu cần, kiểm tra lại port trống) thay vì dừng script; tự bảo vệ không
+#     kill chính script, tiến trình cha hay PID 1
+#   - pattern pgrep của cpulimit thêm ranh giới số để không khớp nhầm PID khác,
 #     python tìm ổ đĩa bỏ qua disk đã có partition được mount, và cảnh báo khi
 #     disk.img Raw hiện tại thuộc OS khác với lựa chọn lần này
 
@@ -220,8 +222,9 @@ install_packages() {
     # qemu-utils (qemu-img convert/resize), ovmf (firmware UEFI),
     # wget/curl/tar (tải image + noVNC), websockify (noVNC server; gói novnc của apt
     # đã cũ nên không cài nữa - script tải noVNC latest trực tiếp từ GitHub),
-    # iproute2 (ss kiểm tra port), procps (ps/pkill tối ưu RAM)
-    "${SUDO[@]}" apt install -y qemu-kvm qemu-utils ovmf unzip cpulimit python3-pip python3 wget curl tar websockify iproute2 procps
+    # iproute2 (ss kiểm tra port), psmisc (fuser tìm tiến trình giữ port),
+    # procps (ps/pkill tối ưu RAM)
+    "${SUDO[@]}" apt install -y qemu-kvm qemu-utils ovmf unzip cpulimit python3-pip python3 wget curl tar websockify iproute2 psmisc procps
     if [ $? -ne 0 ]; then
         echo "Lỗi khi cập nhật hệ thống và cài đặt các gói cần thiết. Vui lòng kiểm tra lại."
         exit 1
@@ -369,6 +372,14 @@ download_image() {
             wget --show-progress -O "$dest" "$url"
         fi
         dl_rc=$?
+        # wget -c lên file đã tải đủ có thể bị server trả 416 và báo lỗi (exit 8);
+        # nếu qemu-img vẫn đọc được file thì coi như đã tải đủ, tiếp tục convert.
+        if [ $dl_rc -ne 0 ] && [ "$resume" = "1" ]; then
+            if [ -n "$(detect_image_format "$dest")" ]; then
+                echo "[3/8] Lưu ý: tải bổ sung báo lỗi (file có thể đã tải đủ từ trước). qemu-img vẫn đọc được, tiếp tục."
+                dl_rc=0
+            fi
+        fi
     elif command -v curl >/dev/null 2>&1; then
         if [ "$resume" = "1" ]; then
             curl -L -C - --fail -o "$dest" "$url"
@@ -682,9 +693,11 @@ optimize_ram_ghcs() {
         "${SUDO[@]}" systemctl disable "$svc" >/dev/null 2>&1 || true
     done
 
-    # Tắt tiến trình desktop/tiện ích nặng mà GHCS không cần (chỉ khi đang chạy)
+    # Tắt tiến trình desktop/tiện ích nặng mà GHCS không cần (chỉ khi đang chạy).
+    # Dùng pkill theo tên tiến trình (không -f) để tránh bắn nhầm tiến trình khác
+    # chỉ tình cờ chứa chuỗi này trong dòng lệnh của nó.
     for proc in tracker-miner-fs-3 tracker-extract gnome-software evolution-alarm-notify; do
-        pkill -f "$proc" >/dev/null 2>&1 || true
+        pkill -x "$proc" >/dev/null 2>&1 || pkill "$proc" >/dev/null 2>&1 || true
     done
 
     # Xoá page cache (cần quyền root, bỏ qua nếu không được)
@@ -721,17 +734,97 @@ stop_old_processes() {
     done
 }
 
-# Kiểm tra port đã có tiến trình khác nghe hay chưa để báo lỗi dễ hiểu
-# (thay vì QEMU/websockify fail với thông báo khó đọc). Gọi sau stop_old_processes.
-check_port_free() {
-    local port="$1" label="$2"
+# Liệt kê PID đang nghe trên một TCP port (ưu tiên ss, dự phòng fuser).
+# ss không hiện PID của tiến trình người khác khi không có quyền root nên nếu
+# không lấy được PID mà port vẫn đang nghe thì thử lại bằng sudo.
+port_listener_pids() {
+    local port="$1" pids=""
     if command -v ss >/dev/null 2>&1; then
-        if ss -tln 2>/dev/null | grep -q ":${port} "; then
-            echo "Lỗi: $label port $port đang bị chiếm bởi tiến trình khác."
-            echo "     Đổi port bằng biến môi trường rồi chạy lại, ví dụ: NOVNC_PORT=6081 VNC_PORT=1 RDP_HOST_PORT=3390"
-            exit 1
+        pids=$(ss -tlnp 2>/dev/null | grep -E ":${port}([[:space:]]|$)" | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -un | tr '\n' ' ')
+        if [ -z "$pids" ] && [ "${#SUDO[@]}" -gt 0 ] && ss -tln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"; then
+            pids=$("${SUDO[@]}" ss -tlnp 2>/dev/null | grep -E ":${port}([[:space:]]|$)" | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -un | tr '\n' ' ')
         fi
     fi
+    if [ -z "$pids" ] && command -v fuser >/dev/null 2>&1; then
+        pids=$(fuser -n tcp "$port" 2>/dev/null | tr '\n' ' ')
+    fi
+    printf '%s' "$pids"
+}
+
+# Đảm bảo port trống trước khi start: port nào bị chiếm thì kill tiến trình giữ port đó
+# (kill thường trước, đợi ~3s, còn cứng đầu thì kill -9), rồi kiểm tra lại port trống.
+# Tự bảo vệ: không bao giờ kill chính script (PID hiện tại), tiến trình cha hay PID 1.
+# Nếu port đang nghe mà không xác định được PID (thiếu quyền) hoặc kill không hiệu lực
+# thì mới báo lỗi rõ ràng và dừng, thay vì để QEMU/websockify lỗi bind khó hiểu.
+ensure_port_free() {
+    local port="$1" label="$2" pids="" pid="" self_pid="$$" parent_pid="" comm=""
+    parent_pid=$(ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ' || true)
+
+    if ! command -v ss >/dev/null 2>&1 && ! command -v fuser >/dev/null 2>&1; then
+        echo "[*] Cảnh báo: không có ss/fuser để kiểm tra port $port ($label), bỏ qua bước giải phóng port."
+        return 0
+    fi
+
+    pids=$(port_listener_pids "$port")
+    # Lọc bỏ PID của chính script, tiến trình cha và PID 1 (phòng khi ss/fuser trả nhầm)
+    filtered=""
+    for pid in $pids; do
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if [ "$pid" = "1" ] || [ "$pid" = "$self_pid" ] || { [ -n "$parent_pid" ] && [ "$pid" = "$parent_pid" ]; }; then
+            echo "[*] Bỏ qua PID $pid trên port $port ($label) vì đó là script/tiến trình cha/PID 1."
+            continue
+        fi
+        filtered="$filtered $pid"
+    done
+    pids=$(printf '%s' "$filtered" | sed 's/^ *//')
+
+    if [ -z "$pids" ]; then
+        # Port vẫn đang nghe nhưng không lấy được PID (thiếu quyền) -> báo rõ thay vì
+        # lặng lẽ đi tiếp rồi lỗi bind ở bước start QEMU/websockify
+        if command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"; then
+            echo "Lỗi: port $port ($label) đang bị chiếm nhưng không xác định được PID của tiến trình giữ port."
+            echo "     Hãy chạy script bằng sudo/root để có quyền kill, hoặc tắt tiến trình đang giữ port rồi chạy lại."
+            exit 1
+        fi
+        return 0
+    fi
+
+    echo "[*] Port $port ($label) đang bị chiếm bởi PID:$pids Đang kill để giải phóng..."
+    for pid in $pids; do
+        comm=$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+        echo "[*]   Kill PID $pid (${comm:-không rõ tên}, port $port, $label)..."
+        "${SUDO[@]}" kill "$pid" >/dev/null 2>&1 || true
+    done
+
+    # Đợi tiến trình cũ chết hẳn (tối đa ~3s)
+    for _ in $(seq 1 6); do
+        still=""
+        for pid in $pids; do
+            pid_alive "$pid" && still="$still $pid"
+        done
+        [ -z "$still" ] && break
+        sleep 0.5
+    done
+
+    # Còn cứng đầu thì kill -9
+    for pid in $pids; do
+        if pid_alive "$pid"; then
+            echo "[*]   PID $pid vẫn còn sống, kill -9..."
+            "${SUDO[@]}" kill -9 "$pid" >/dev/null 2>&1 || true
+        fi
+    done
+    sleep 0.5
+
+    # Kiểm tra lại: port phải trống trước khi start
+    if [ -n "$(port_listener_pids "$port")" ]; then
+        echo "Lỗi: không giải phóng được port $port ($label) (PID còn lại: $(port_listener_pids "$port"))."
+        echo "     Hãy kiểm tra tiến trình đang giữ port, hoặc đổi port bằng biến môi trường rồi chạy lại:"
+        echo "     ví dụ: NOVNC_PORT=6081 VNC_PORT=1 RDP_HOST_PORT=3390 bash minhneko-ghcsvm.sh"
+        exit 1
+    fi
+    echo "[*] Đã giải phóng port $port ($label)."
 }
 
 start_vm() {
@@ -751,9 +844,9 @@ start_vm() {
     CPU_MODEL="host,+topoext,hv_relaxed,hv_spinlocks=0x1fff,hv-vapic,hv-time,kvm=on"
     echo "[7/8] Chạy VM bằng KVM (accel=kvm, cpu=host)"
 
-    # Kiểm tra port VNC/RDP còn trống trước khi start (tiến trình cũ đã tắt ở trên)
-    check_port_free "$VNC_ACTUAL_PORT" "VNC"
-    check_port_free "$RDP_HOST_PORT" "RDP hostfwd"
+    # Port nào bị chiếm thì kill tiến trình giữ port đó (tiến trình cũ đã tắt ở trên)
+    ensure_port_free "$VNC_ACTUAL_PORT" "VNC"
+    ensure_port_free "$RDP_HOST_PORT" "RDP hostfwd"
 
     # Tham số OVMF theo dạng firmware tìm thấy ở bước 4 (đã copy vào /mnt)
     OVMF_ARGS=()
@@ -822,11 +915,11 @@ start_vm() {
     echo "[7/8] VM đang chạy, PID=$VM_PID (pidfile: $QEMU_PIDFILE)"
 
     # cpulimit theo PID (bản nháp dùng "cpulimit -- sudo kvm -daemonize" sẽ mất track PID).
-    # Lưu ý: cpulimit không có flag "-m" (đó là của timeout) -> chỉ dùng -l 80 -p PID.
-    # QEMU chạy bằng sudo nên cpulimit cũng cần sudo mới theo dõi được tiến trình.
-    # Dùng -b để cpulimit tự chạy nền, rồi kiểm tra PID còn sống trước khi ghi pidfile.
+    # Cờ "-m" của cpulimit là --monitor-forks (hợp lệ, theo dõi cả tiến trình con/fork
+    # của QEMU) chứ không phải của timeout. QEMU chạy bằng sudo nên cpulimit cũng cần
+    # sudo mới theo dõi được tiến trình. Dùng -b để chạy nền, kiểm tra PID sống rồi ghi pidfile.
     if command -v cpulimit >/dev/null 2>&1; then
-        "${SUDO[@]}" cpulimit -b -l 80 -p "$VM_PID" -o "$MNT/cpulimit.log" >/dev/null 2>&1 || true
+        "${SUDO[@]}" cpulimit -b -m -l 80 -p "$VM_PID" -o "$MNT/cpulimit.log" >/dev/null 2>&1 || true
         sleep 1
         CPULIMIT_PID=""
         if command -v pgrep >/dev/null 2>&1; then
@@ -995,8 +1088,8 @@ start_novnc() {
         exit 1
     fi
 
-    # Kiểm tra port noVNC còn trống trước khi start
-    check_port_free "$NOVNC_PORT" "noVNC"
+    # Port noVNC bị chiếm thì kill tiến trình giữ port rồi mới start websockify
+    ensure_port_free "$NOVNC_PORT" "noVNC"
 
     # Chạy âm thầm (nền + log ra file), ghi pidfile để dừng lại khi cần
     nohup "$WEBSOCKIFY_BIN" --web "$NOVNC_WEB_ROOT" "$NOVNC_PORT" "127.0.0.1:$VNC_ACTUAL_PORT" >"$MNT/novnc.log" 2>&1 &
@@ -1040,6 +1133,7 @@ print_done() {
     echo "  Log noVNC   : $MNT/novnc.log"
     echo ""
     echo "  Dừng VM:  sudo kill \$(cat $QEMU_PIDFILE $NOVNC_PIDFILE $CPULIMIT_PIDFILE 2>/dev/null) 2>/dev/null; true"
+    echo "  (Lần chạy sau: port VNC/RDP/noVNC bị chiếm sẽ tự được kill để giải phóng.)"
     echo "=============================="
 }
 
