@@ -1,9 +1,13 @@
 #!/bin/bash
 # minhneko-ghcsvm.sh - Tạo và khởi chạy VM trên GHCS (GitHub Codespaces)
 # Repo: VM-Scripts/MinhNeko-Group (thực tế trên GitHub: MinhNeko-Group/VM-Script)
-# Cách dùng: sudo bash minhneko-ghcsvm.sh
-#   Có thể ghi đè biến qua môi trường, ví dụ:
-#   sudo NOVNC_PORT=6080 VNC_PORT=0 bash minhneko-ghcsvm.sh
+# Cách dùng: chạy trong root shell bằng sudo su rồi chạy script:
+#   sudo su
+#   bash minhneko-ghcsvm.sh
+#   (Nếu chạy trực tiếp bằng user thường, script sẽ tự chuyển sang root bằng
+#    sudo su rồi exec lại chính nó một lần duy nhất.)
+#   Có thể ghi đè biến qua môi trường, ví dụ (trong root shell):
+#   NOVNC_PORT=6080 VNC_PORT=0 bash minhneko-ghcsvm.sh
 #
 # Luồng chạy:
 #   1. apt update + cài package cần thiết (qemu-kvm, cpulimit, python3-pip, ...)
@@ -50,8 +54,11 @@
 #   - noVNC cũ (v1.4.0 + gói apt novnc) -> nâng lên latest v1.7.0, tải trực tiếp từ
 #     GitHub vào /mnt/novnc (không phụ thuộc gói apt cũ), tự detect thư mục giải nén
 #   - File tải dùng thẳng tên disk.img (nội dung QCOW2): tải xong dùng
-#     "qemu-img convert -O raw disk.img disk.raw.tmp" rồi mv thay thế disk.img
-#     (convert trực tiếp lên cùng file input=output sẽ lỗi/hỏng file).
+#     "qemu-img convert -O raw" MỘT lần duy nhất ra file tạm đuôi .img
+#     (disk.convert.tmp.img) rồi mv thay thế disk.img. KHÔNG convert ra file
+#     .raw rồi lại convert/đổi thành .img (convert trực tiếp lên cùng file
+#     input=output sẽ lỗi/hỏng file nên cần file tạm, nhưng file tạm cũng
+#     phải đuôi .img và được kiểm tra đúng định dạng Raw trước khi thay thế).
 #     File disk.qcow2 của bản cũ (nếu có) được tự đổi tên/xoá khi nâng cấp.
 #   - Kiểm tra định dạng thật trước khi bỏ qua tải: disk.img còn là qcow2 thì
 #     convert tiếp thay vì nhầm là disk raw đã xong; file tạm khi convert được
@@ -78,11 +85,17 @@
 #   - Bảo mật: /mnt chmod 700 thay vì 777, hostfwd RDP và noVNC chỉ nghe 127.0.0.1
 #     (NOVNC_BIND=0.0.0.0 nếu cần mở ra ngoài, sẽ có cảnh báo vì noVNC không có xác
 #     thực), giải nén noVNC bằng --no-same-owner --no-same-permissions, pip fallback
-#     chỉ cài --user thay vì --break-system-packages
+#     cài --user trước rồi mới --break-system-packages khi bị PEP 668 chặn (root shell)
 #   - Quy tắc tên file: định dạng Raw dùng đuôi .img nên file sau convert vẫn là
-#     disk.img (convert ra file tạm rồi mv thay thế, kiểm tra đúng đuôi .img +
-#     đúng định dạng Raw thật trước khi thay thế; file tạm disk.raw.tmp bị dọn
-#     ở trap, không bao giờ tồn tại cùng lúc với disk.img hoàn chỉnh)
+#     disk.img (convert MỘT lần duy nhất ra file tạm đuôi .img
+#     disk.convert.tmp.img, kiểm tra đúng đuôi .img + đúng định dạng Raw thật,
+#     mv thay thế rồi kiểm tra lại disk.img; file tạm bị dọn ở trap, file cũ
+#     disk.raw.tmp nếu còn sót từ bản trước cũng bị dọn)
+#   - Quyền chạy: script bắt buộc chạy trong root shell (sudo su). Nếu chạy
+#     bằng user thường, script tự exec lại bằng sudo su một lần duy nhất
+#     (chống lặp bằng biến MINHNEKO_GHCSVM_ROOTED, giữ nguyên các biến cấu
+#     hình như NOVNC_PORT/VM_SPEC... và đối số dòng lệnh) nên mọi lệnh đặc
+#     quyền chạy thẳng bằng root, không còn sudo lẻ tẻ từng lệnh (SUDO luôn rỗng)
 #   - Sửa lỗi logic/bảo mật: download_image ghi .disk-source-url bằng sudo khi
 #     cần (tránh lỗi quyền làm mất dấu vết resume), convert xong đặt quyền 600
 #     cho disk.img, wget/curl tải image kiểm tra https + mã thoát rõ ràng,
@@ -100,6 +113,60 @@
 
 set -o pipefail
 
+# ---------- Quyền root: bắt buộc chạy trong root shell (sudo su) ----------
+# Cách chạy đúng: sudo su rồi bash minhneko-ghcsvm.sh (đã là root -> đi tiếp).
+# Nếu chạy trực tiếp bằng user thường, script tự chuyển sang root bằng
+# `sudo su -c ...` rồi exec lại chính file này (một lần duy nhất, cờ
+# MINHNEKO_GHCSVM_ROOTED chống lặp, giữ nguyên các biến cấu hình đã truyền
+# qua môi trường như NOVNC_PORT/VM_SPEC/FAST_RUN... và mọi đối số dòng lệnh).
+if [ "$(id -u)" -ne 0 ]; then
+    if [ "${MINHNEKO_GHCSVM_ROOTED:-}" = "1" ]; then
+        echo "Lỗi: đã thử chuyển root bằng sudo su nhưng vẫn không phải root. Hãy chạy lại:"
+        echo "     sudo su"
+        echo "     bash minhneko-ghcsvm.sh"
+        exit 1
+    fi
+    if ! command -v sudo >/dev/null 2>&1; then
+        echo "Lỗi: cần sudo để chuyển sang root. Hãy chạy bằng root:"
+        echo "     sudo su"
+        echo "     bash minhneko-ghcsvm.sh"
+        exit 1
+    fi
+    case "$(basename -- "$0")" in
+        bash|sh|dash|-)
+            echo "Lỗi: không chạy kiểu pipe (curl | bash) được vì script phải tự chuyển sang root bằng sudo su."
+            echo "     Hãy tải file minhneko-ghcsvm.sh về máy rồi chạy:"
+            echo "     sudo su"
+            echo "     bash minhneko-ghcsvm.sh"
+            exit 1
+            ;;
+    esac
+    case "$0" in
+        /*) _ghcs_script_abs="$0" ;;
+        */*) _ghcs_script_abs="$PWD/${0#./}" ;;
+        *) _ghcs_script_abs=$(command -v "$0" 2>/dev/null || printf '%s/%s' "$PWD" "$0") ;;
+    esac
+    if [ ! -f "$_ghcs_script_abs" ]; then
+        echo "Lỗi: không xác định được đường dẫn script ($0). Hãy tải file minhneko-ghcsvm.sh về máy rồi chạy:"
+        echo "     sudo su"
+        echo "     bash minhneko-ghcsvm.sh"
+        exit 1
+    fi
+    _ghcs_root_cmd="MINHNEKO_GHCSVM_ROOTED=1"
+    for _ghcs_v in NOVNC_PORT VNC_PORT RDP_HOST_PORT VM_GPU VM_DISK_TYPE FAST_RUN FORCE_APT VM_SPEC NOVNC_BIND DISK_SIZE_GB VM_UUID NOVNC_VERSION NOVNC_SKIP_DOWNLOAD; do
+        if [ -n "${!_ghcs_v+x}" ]; then
+            _ghcs_root_cmd="$_ghcs_root_cmd $_ghcs_v=$(printf '%q' "${!_ghcs_v}")"
+        fi
+    done
+    _ghcs_root_cmd="$_ghcs_root_cmd exec bash $(printf '%q' "$_ghcs_script_abs")"
+    for _ghcs_a in "$@"; do
+        _ghcs_root_cmd="$_ghcs_root_cmd $(printf '%q' "$_ghcs_a")"
+    done
+    echo "[*] Script cần chạy bằng root. Đang chuyển sang root shell bằng sudo su..."
+    exec sudo su -c "$_ghcs_root_cmd"
+fi
+export MINHNEKO_GHCSVM_ROOTED=1
+
 # ---------- Biến cấu hình (có thể ghi đè bằng biến môi trường) ----------
 NOVNC_PORT="${NOVNC_PORT:-6080}"   # Port noVNC (mặc định 6080)
 VNC_PORT="${VNC_PORT:-0}"          # 0 = display :0 (port 5900). Nếu >= 1000 thì hiểu là port thật, vd 5900
@@ -114,7 +181,7 @@ DISK_SIZE_GB="${DISK_SIZE_GB:-450}" # Dung lượng disk VM sau khi resize
 VM_UUID="${VM_UUID:-e47ddb84-fb4d-46f9-b531-14bb15156336}"
 MNT="/mnt"                          # Mọi thứ đều bỏ vào /mnt
 DISK_IMG="$MNT/disk.img"            # File ổ đĩa duy nhất: tải về chứa QCOW2, sau convert là Raw (đuôi .img)
-DISK_RAW_TMP="$MNT/disk.raw.tmp"    # File Raw tạm khi convert (cùng /mnt để mv thay thế tức thì, dọn bởi trap)
+DISK_CONVERT_TMP="$MNT/disk.convert.tmp.img" # File Raw tạm ĐUÔI .img khi convert 1 lần duy nhất (cùng /mnt để mv thay thế tức thì, dọn bởi trap)
 DISK_SOURCE_FILE="$MNT/.disk-source-url" # URL của image đã tải, tránh resume nhầm sang OS khác
 OVMF_CODE_DST="$MNT/OVMF_CODE.fd"
 OVMF_VARS_DST="$MNT/OVMF_VARS.fd"
@@ -135,21 +202,25 @@ NOVNC_SKIP_DOWNLOAD="${NOVNC_SKIP_DOWNLOAD:-0}"
 # Dọn file tạm (convert Raw dở, giải nén noVNC dở) khi thoát script kể cả Ctrl-C.
 # File disk.img gốc (QCOW2) luôn được giữ lại để chạy sau convert tiếp, không bị xoá oan.
 cleanup_tmp_files() {
-    rm -f "$DISK_RAW_TMP" 2>/dev/null || true
+    # File tạm convert hiện tại (đuôi .img) + file sót từ bản cũ (disk.raw.tmp) nếu có
+    rm -f "$DISK_CONVERT_TMP" "$MNT/disk.raw.tmp" 2>/dev/null || true
     rm -rf "$MNT/.novnc-extract" 2>/dev/null || true
 }
 trap cleanup_tmp_files EXIT
 trap 'cleanup_tmp_files; exit 130' INT
 trap 'cleanup_tmp_files; exit 143' TERM
 
-# ---------- sudo (nếu đã là root thì không cần sudo) ----------
+# ---------- Quyền root ----------
+# Script luôn chạy trong root shell (sudo su) nhờ bootstrap ở đầu file:
+# nếu tới đây vẫn chưa phải root nghĩa là sudo su thất bại -> dừng ngay thay
+# vì chạy nửa vời bằng sudo từng lệnh. Vì vậy SUDO luôn rỗng và các lệnh
+# "${SUDO[@]} ..." chạy thẳng bằng root.
 SUDO=()
 if [ "$(id -u)" -ne 0 ]; then
-    if ! command -v sudo >/dev/null 2>&1; then
-        echo "Lỗi: cần sudo để chạy script này. Vui lòng chạy bằng root hoặc cài sudo."
-        exit 1
-    fi
-    SUDO=(sudo)
+    echo "Lỗi: script phải chạy trong root shell. Hãy chạy lại bằng:"
+    echo "     sudo su"
+    echo "     bash minhneko-ghcsvm.sh"
+    exit 1
 fi
 
 # Kiểm tra một file có phải Raw hoàn chỉnh theo đúng quy tắc tên file hay không:
@@ -167,20 +238,17 @@ disk_img_is_complete_raw() {
 }
 
 # Kiểm tra tiến trình còn sống qua /proc (kill -0 báo sai với tiến trình của root
-# khi người chạy không phải root, ví dụ QEMU khởi động bằng sudo)
+# khi người chạy không phải root; script luôn ở root shell sudo su)
 pid_alive() {
     [ -n "${1:-}" ] && [ -d "/proc/$1" ]
 }
 
-# Chạy lệnh "nhìn tiến trình" (ss/ps/pgrep...): khi không phải root thì chạy bằng
-# sudo để nhìn thấy PID của tiến trình thuộc root (vd QEMU/websockify chạy sudo),
-# tránh bỏ sót tiến trình giữ port. Trả output + giữ nguyên mã thoát của lệnh.
+# Chạy lệnh "nhìn tiến trình" (ss/ps/pgrep...): script luôn ở root shell
+# (sudo su) nên nhìn thấy mọi PID kể cả của root. Trả output + giữ nguyên mã thoát.
 run_priv() {
-    if [ "$(id -u)" -ne 0 ] && [ "${#SUDO[@]}" -gt 0 ]; then
-        "${SUDO[@]}" "$@"
-    else
-        "$@"
-    fi
+    # Đã là root (sudo su) nên chạy thẳng; giữ hàm này để các chỗ gọi
+    # "nhìn tiến trình của root" không phải sửa logic.
+    "$@"
 }
 
 # Đọc từ terminal kể cả khi script được chạy bằng curl | bash
@@ -265,7 +333,7 @@ if [ "$(uname -m)" != "x86_64" ]; then
 fi
 
 if [ "$NOVNC_PORT" -lt 1024 ] && [ "$(id -u)" -ne 0 ]; then
-    echo "Cảnh báo: NOVNC_PORT=$NOVNC_PORT < 1024 cần quyền root để mở port. Hãy chạy script bằng sudo/root hoặc chọn port >= 1024."
+    echo "Cảnh báo: NOVNC_PORT=$NOVNC_PORT < 1024 cần quyền root để mở port. Script phải chạy trong root shell (sudo su) hoặc chọn port >= 1024."
 fi
 
 echo "=============================="
@@ -430,24 +498,15 @@ mount_large_disk() {
     echo "Phân vùng $target_dev đã được mount vào /mnt."
 }
 
-# Đảm bảo /mnt ghi được bởi user chạy script mà vẫn an toàn: chown cho user đó
-# rồi chmod 700 (QEMU chạy bằng sudo/root vẫn đọc/ghi được nhờ quyền root)
+# Đảm bảo /mnt an toàn: script luôn chạy trong root shell (sudo su) nên chỉ
+# cần chmod 700 (root đọc/ghi được mọi thứ). Chỉ fallback 777 khi filesystem
+# không hỗ trợ chmod, kèm cảnh báo để script vẫn chạy được.
 ensure_mnt_writable() {
-    local owner="${SUDO_USER:-$(id -un)}"
-    # Bảo mật: KHÔNG chmod 777 vô điều kiện. Chown /mnt cho user chạy script rồi
-    # chmod 700: user sở hữu ghi được, QEMU/cpulimit chạy bằng sudo (root) vẫn
-    # đọc/ghi được nhờ quyền root. Filesystem không hỗ trợ chown (ntfs/exfat)
-    # thì mới fallback 777 kèm cảnh báo để script vẫn chạy được.
-    if [ "$(id -u)" -eq 0 ]; then
-        "${SUDO[@]}" chmod 700 "$MNT" 2>/dev/null || true
-        return 0
-    fi
-    "${SUDO[@]}" chown "$owner" "$MNT" >/dev/null 2>&1 || true
-    "${SUDO[@]}" chmod 700 "$MNT" >/dev/null 2>&1 || true
+    chmod 700 "$MNT" 2>/dev/null || true
     if [ ! -w "$MNT" ]; then
-        echo "[*] Cảnh báo bảo mật: không đặt được quyền 700 an toàn cho $MNT (filesystem có thể không hỗ trợ chown)."
+        echo "[*] Cảnh báo bảo mật: không đặt được quyền 700 an toàn cho $MNT (filesystem có thể không hỗ trợ chmod)."
         echo "    Đang fallback chmod 777 để script chạy tiếp được trên filesystem này."
-        "${SUDO[@]}" chmod 777 "$MNT" >/dev/null 2>&1 || true
+        chmod 777 "$MNT" 2>/dev/null || true
     fi
 }
 
@@ -519,8 +578,8 @@ download_image() {
     fi
 
     # Ghi lại URL nguồn để lần chạy sau không resume nhầm sang OS khác.
-    # Dùng sudo khi cần: file có thể thuộc root từ lần chạy trước, ghi thường sẽ
-    # lỗi âm thầm làm mất dấu vết khiến lần sau resume nhầm OS.
+    # File có thể thuộc root từ lần chạy trước: script luôn ở root shell
+    # (sudo su) nên ghi thẳng được; tee là lớp dự phòng cuối.
     if ! printf '%s' "$url" >"$DISK_SOURCE_FILE" 2>/dev/null; then
         printf '%s' "$url" | "${SUDO[@]}" tee "$DISK_SOURCE_FILE" >/dev/null 2>&1 || true
     fi
@@ -528,8 +587,11 @@ download_image() {
 }
 
 # Chuyển /mnt/disk.img từ QCOW2 sang Raw bằng qemu-img.
-# Không convert trực tiếp lên cùng file (input = output sẽ lỗi/hỏng):
-# convert ra $DISK_RAW_TMP trước, kiểm tra đúng định dạng Raw rồi mới mv thay thế.
+# Chỉ convert MỘT lần duy nhất: từ disk.img (QCOW2) ra file tạm đuôi .img
+# ($DISK_CONVERT_TMP) bằng qemu-img convert -O raw. KHÔNG convert ra file
+# .raw rồi lại convert/đổi sang .img. Kiểm tra file tạm đúng đuôi .img +
+# đúng ruột Raw rồi mới mv thay thế disk.img và kiểm tra lại lần cuối.
+# Không convert trực tiếp lên cùng file (input = output sẽ lỗi/hỏng).
 # Nếu convert thất bại thì giữ nguyên disk.img (QCOW2) để chạy lại/thử lại được.
 convert_disk_img() {
     local img_format=""
@@ -550,39 +612,55 @@ convert_disk_img() {
         echo "      qemu-img convert tạo file sparse ở vùng rỗng nên thường vẫn chạy được; nếu báo hết dung lượng, hãy giải phóng chỗ trống rồi chạy lại."
     fi
 
-    echo "[3/8] Đang chuyển QCOW2 sang Raw bằng qemu-img..."
-    echo "      $DISK_IMG (QCOW2) -> $DISK_RAW_TMP (Raw) -> $DISK_IMG"
-    rm -f "$DISK_RAW_TMP" || true
+    echo "[3/8] Đang chuyển QCOW2 sang Raw bằng qemu-img (một lần duy nhất, ra thẳng file đuôi .img)..."
+    echo "      $DISK_IMG (QCOW2) -> $DISK_CONVERT_TMP (Raw, đuôi .img) -> $DISK_IMG"
+    rm -f "$DISK_CONVERT_TMP" "$MNT/disk.raw.tmp" || true
     # Không ép "-f qcow2": để qemu-img tự nhận diện định dạng đầu vào
-    if ! "${SUDO[@]}" qemu-img convert -O raw -p "$DISK_IMG" "$DISK_RAW_TMP"; then
+    if ! qemu-img convert -O raw -p "$DISK_IMG" "$DISK_CONVERT_TMP"; then
         echo "Lỗi khi convert QCOW2 sang Raw bằng qemu-img. Thông tin image:"
         qemu-img info "$DISK_IMG" || true
-        rm -f "$DISK_RAW_TMP" || true
+        rm -f "$DISK_CONVERT_TMP" || true
         return 1
     fi
 
+    # Kiểm tra file tạm ngay sau convert: đúng đuôi .img VÀ ruột thật là Raw
+    case "$DISK_CONVERT_TMP" in
+        *.img) ;;
+        *) echo "Lỗi: file tạm sau convert phải có đuôi .img (hiện tại: $DISK_CONVERT_TMP)."; rm -f "$DISK_CONVERT_TMP" || true; return 1 ;;
+    esac
     local out_format=""
-    out_format=$(detect_image_format "$DISK_RAW_TMP")
+    out_format=$(detect_image_format "$DISK_CONVERT_TMP")
     if [ "$out_format" != "raw" ]; then
         echo "Lỗi: file sau convert không phải Raw (định dạng: ${out_format:-không xác định được}). Giữ nguyên $DISK_IMG gốc, không thay thế."
-        rm -f "$DISK_RAW_TMP" || true
+        rm -f "$DISK_CONVERT_TMP" || true
         return 1
     fi
     # Quy tắc tên file: Raw dùng đuôi .img, file đích phải đúng tên disk.img
     case "$DISK_IMG" in
         *.img) ;;
-        *) echo "Lỗi: tên file Raw đích phải có đuôi .img (hiện tại: $DISK_IMG)."; return 1 ;;
+        *) echo "Lỗi: tên file Raw đích phải có đuôi .img (hiện tại: $DISK_IMG)."; rm -f "$DISK_CONVERT_TMP" || true; return 1 ;;
     esac
 
-    "${SUDO[@]}" mv -f "$DISK_RAW_TMP" "$DISK_IMG"
-    if [ $? -ne 0 ]; then
-        echo "Lỗi khi thay thế $DISK_IMG bằng file Raw vừa convert ($DISK_RAW_TMP)."
+    if ! mv -f "$DISK_CONVERT_TMP" "$DISK_IMG"; then
+        echo "Lỗi khi thay thế $DISK_IMG bằng file Raw vừa convert ($DISK_CONVERT_TMP)."
         return 1
     fi
     # Bảo mật: ổ đĩa VM chứa toàn bộ dữ liệu guest -> chỉ owner đọc/ghi (600).
-    # QEMU chạy bằng sudo/root vẫn mở được nhờ quyền root.
-    "${SUDO[@]}" chmod 600 "$DISK_IMG" 2>/dev/null || true
-    echo "[3/8] Convert hoàn tất: $DISK_IMG đã là Raw (.img) ($(du -h "$DISK_IMG" | cut -f1))"
+    # QEMU chạy bằng root vẫn mở được nhờ quyền root.
+    chmod 600 "$DISK_IMG" 2>/dev/null || true
+    # Kiểm tra lại lần cuối sau khi đổi tên: disk.img phải đúng đuôi .img
+    # và ruột thật được qemu-img nhận diện là Raw
+    case "$DISK_IMG" in
+        *.img) ;;
+        *) echo "Lỗi: sau convert, $DISK_IMG không đúng đuôi .img."; return 1 ;;
+    esac
+    local final_format=""
+    final_format=$(detect_image_format "$DISK_IMG")
+    if [ "$final_format" != "raw" ]; then
+        echo "Lỗi: sau convert, $DISK_IMG không phải Raw (định dạng: ${final_format:-không xác định được})."
+        return 1
+    fi
+    echo "[3/8] Convert hoàn tất và đã kiểm tra: $DISK_IMG là Raw (.img) ($(du -h "$DISK_IMG" | cut -f1))"
     return 0
 }
 
@@ -594,7 +672,7 @@ choose_and_download_os() {
     if [ "$FAST_RUN" = "1" ] && [ -f "$DISK_IMG" ] && [ -s "$DISK_IMG" ]; then
         if disk_img_is_complete_raw "$DISK_IMG"; then
             echo "[3/8] FAST_RUN: đã có $DISK_IMG (Raw hoàn chỉnh), bỏ qua chọn OS/tải/convert để chạy QEMU ngay."
-            echo "      Muốn tải lại OS khác: xoá $DISK_IMG rồi chạy lại, hoặc FAST_RUN=0 bash minhneko-ghcsvm.sh"
+            echo "      Muốn tải lại OS khác: xoá $DISK_IMG rồi chạy lại, hoặc FAST_RUN=0 bash minhneko-ghcsvm.sh (trong root shell sudo su)"
             if [ -f "$MNT/disk.qcow2" ]; then
                 echo "[3/8] Xoá file cũ $MNT/disk.qcow2 không còn cần thiết (đã có $DISK_IMG)..."
                 rm -f "$MNT/disk.qcow2" || true
@@ -800,7 +878,7 @@ setup_ovmf() {
         fi
     else
         echo "Lỗi: không tìm thấy file OVMF nào trong /usr/share/OVMF, /usr/share/ovmf, /usr/share/qemu."
-        echo "     Gói ovmf có thể chưa cài đúng. Chạy: sudo apt install -y ovmf"
+        echo "     Gói ovmf có thể chưa cài đúng. Chạy lại: apt install -y ovmf (đang ở root shell sudo su)"
         exit 1
     fi
 }
@@ -956,12 +1034,11 @@ stop_old_processes() {
 }
 
 # Liệt kê PID đang nghe trên một TCP port (ưu tiên ss, dự phòng fuser).
-# ss không hiện PID của tiến trình người khác khi không có quyền root nên nếu
-# không lấy được PID mà port vẫn đang nghe thì thử lại bằng sudo.
+# Script luôn ở root shell (sudo su) nên ss hiện được PID của mọi tiến trình.
 port_listener_pids() {
     local port="$1" pids=""
     if command -v ss >/dev/null 2>&1; then
-        # Chạy bằng sudo (run_priv) khi không phải root để thấy PID của tiến trình root
+        # run_priv chạy thẳng (đã là root sudo su) để thấy PID của tiến trình root
         pids=$(run_priv ss -tlnp 2>/dev/null | grep -E ":${port}([[:space:]]|$)" | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -un | tr '\n' ' ')
     fi
     if [ -z "$pids" ] && command -v fuser >/dev/null 2>&1; then
@@ -1004,7 +1081,7 @@ ensure_port_free() {
         # lặng lẽ đi tiếp rồi lỗi bind ở bước start QEMU/websockify
         if command -v ss >/dev/null 2>&1 && run_priv ss -tln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"; then
             echo "Lỗi: port $port ($label) đang bị chiếm nhưng không xác định được PID của tiến trình giữ port."
-            echo "     Hãy chạy script bằng sudo/root để có quyền kill, hoặc tắt tiến trình đang giữ port rồi chạy lại."
+            echo "     Hãy chạy lại trong root shell: sudo su rồi bash minhneko-ghcsvm.sh, hoặc tắt tiến trình đang giữ port rồi chạy lại."
             exit 1
         fi
         return 0
@@ -1176,15 +1253,15 @@ start_vm() {
 
     # cpulimit theo PID (bản nháp dùng "cpulimit -- sudo kvm -daemonize" sẽ mất track PID).
     # Cờ "-m" của cpulimit là --monitor-forks (hợp lệ, theo dõi cả tiến trình con/fork
-    # của QEMU) chứ không phải của timeout. QEMU chạy bằng sudo nên cpulimit cũng cần
-    # sudo mới theo dõi được tiến trình. Dùng -b để chạy nền, kiểm tra PID sống rồi ghi pidfile.
+    # của QEMU) chứ không phải của timeout. Script luôn ở root shell (sudo su) nên
+    # cpulimit theo dõi được QEMU của root. Dùng -b để chạy nền, kiểm tra PID sống rồi ghi pidfile.
     if command -v cpulimit >/dev/null 2>&1; then
         "${SUDO[@]}" cpulimit -b -m -l 80 -p "$VM_PID" -o "$MNT/cpulimit.log" >/dev/null 2>&1 || true
         sleep 1
         CPULIMIT_PID=""
         if command -v pgrep >/dev/null 2>&1; then
             # Thêm ranh giới số sau PID để không khớp nhầm "-p 1234" khi tìm "-p 123".
-            # Chạy bằng sudo (run_priv) vì cpulimit chạy bằng sudo, pgrep thường không thấy.
+            # run_priv chạy thẳng (đã là root sudo su) vì cpulimit thuộc root, pgrep thường không thấy.
             CPULIMIT_PID=$(run_priv pgrep -n -f "cpulimit.*-p ${VM_PID}([[:space:]]|$)" 2>/dev/null || true)
         fi
         if [ -n "$CPULIMIT_PID" ] && pid_alive "$CPULIMIT_PID"; then
@@ -1340,8 +1417,10 @@ start_novnc() {
     WEBSOCKIFY_BIN=$(command -v websockify || true)
     if [ -z "$WEBSOCKIFY_BIN" ]; then
         echo "[8/8] Chưa có websockify, đang cài bằng pip3..."
-        # Bảo mật: chỉ cài cho user (--user), không phá hệ thống bằng --break-system-packages
-        pip3 install --user websockify >/dev/null 2>&1 || true
+        # Script chạy trong root shell (sudo su): pip --user của root cài vào
+        # /root/.local/bin (script đã kiểm tra đường dẫn này ở dưới). Nếu bị
+        # PEP 668 chặn thì mới dùng --break-system-packages (máy GHCS tạm thời).
+        pip3 install --user websockify >/dev/null 2>&1 || pip3 install --break-system-packages websockify >/dev/null 2>&1 || true
         WEBSOCKIFY_BIN=$(command -v websockify || true)
         if [ -z "$WEBSOCKIFY_BIN" ] && [ -x "$HOME/.local/bin/websockify" ]; then
             WEBSOCKIFY_BIN="$HOME/.local/bin/websockify"
@@ -1423,7 +1502,7 @@ print_done() {
     echo "  Log VM      : $VM_CONSOLE_LOG"
     echo "  Log noVNC   : $MNT/novnc.log"
     echo ""
-    echo "  Dừng VM:  sudo kill \$(cat $QEMU_PIDFILE $NOVNC_PIDFILE $CPULIMIT_PIDFILE 2>/dev/null) 2>/dev/null; true"
+    echo "  Dừng VM:  kill \$(cat $QEMU_PIDFILE $NOVNC_PIDFILE $CPULIMIT_PIDFILE 2>/dev/null) 2>/dev/null; true"
     echo "  (Lần chạy sau: port VNC/RDP/noVNC bị chiếm sẽ tự được kill để giải phóng.)"
     echo "=============================="
 }
