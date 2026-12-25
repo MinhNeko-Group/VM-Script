@@ -20,7 +20,8 @@
 #   4. Cài OVMF và copy firmware vào /mnt (dùng cho cả 22.04 lẫn 24.04)
 #   5. Tối ưu RAM trên GHCS (best-effort, không làm dừng script nếu lỗi)
 #   6. Khởi chạy VM bằng KVM/QEMU trên CPU AMD: ổ NVMe disk.img + CD-ROM ISO,
-#      GPU virtio-vga-gl, card mạng virtio-net-pci, cấu hình cố định 4vCPU|15GB
+#      GPU virtio-vga-gl, card mạng virtio-net-pci, cấu hình cố định
+#      15G RAM | 4 Core | 450GB Disk
 #   7. Tải/chạy noVNC latest âm thầm: noVNC port 6080 -> VNC port 5900 (display :0)
 #
 # Sau khi cài xong Ubuntu vào disk.img thì xoá ISO trong /mnt (hoặc chạy lại
@@ -46,7 +47,7 @@
 #   - Bỏ cpulimit hoàn toàn (không cài gói, không chạy nền, không pidfile):
 #     GHCS đã tự giới hạn tài nguyên, cpulimit chỉ thêm tiến trình thừa
 #   - Bỏ menu chọn cấu hình VM và các biến VM_SPEC/VM_DISK_TYPE/DISK_SIZE_GB/
-#     FAST_RUN/FORCE_APT: cấu hình cố định 4vCPU | 15GB RAM | disk 450GB, ổ đĩa
+#     FAST_RUN/FORCE_APT: cấu hình cố định 15G RAM | 4 Core | 450GB Disk, ổ đĩa
 #     luôn là NVMe, không lạm dụng biến môi trường để tránh cấu hình sai khó hiểu
 #   - Chỉ còn 3 biến môi trường thật sự cần: NOVNC_PORT, VNC_PORT, RDP_HOST_PORT
 #     (đổi port khi bị trùng) và NOVNC_VERSION/NOVNC_SKIP_DOWNLOAD cho noVNC
@@ -244,7 +245,7 @@ echo "  MinhNeko GHCS VM"
 echo "  NOVNC_PORT=$NOVNC_PORT | VNC_PORT=$VNC_PORT (display :$VNC_DISPLAY -> port $VNC_ACTUAL_PORT) | RDP host=$RDP_HOST_PORT"
 echo "  Ổ đĩa VM    : NVMe $DISK_IMG (Raw 450GB) + CD-ROM ISO"
 echo "  GPU         : virtio-vga-gl | CPU: host (AMD, KVM)"
-echo "  Cấu hình    : 4vCPU | 15GB RAM (cố định, không chọn cấu hình)"
+echo "  Cấu hình    : 15G RAM | 4 Core | 450GB Disk (cố định, không chọn cấu hình)"
 if [ -n "$NOVNC_VERSION" ]; then
     echo "  noVNC       : $NOVNC_VERSION (đã ghim)"
 else
@@ -1108,7 +1109,7 @@ print_done() {
     echo "=============================="
     echo "  HOÀN TẤT - VM ĐÃ ĐƯỢC KHỞI ĐỘNG"
     echo "=============================="
-    echo "  Cấu hình VM : 4vCPU | 15GB RAM | 450GB Disk ($DISK_IMG)"
+    echo "  Cấu hình VM : 15G RAM | 4 Core | 450GB Disk ($DISK_IMG)"
     echo "  Disk file   : $DISK_IMG (Raw .img, NVMe)"
     echo "  CD-ROM ISO  : $ISO_FILE (cài Ubuntu vào disk.img qua noVNC; cài xong có thể xoá ISO này)"
     echo "  noVNC bind  : 127.0.0.1:$NOVNC_PORT (chỉ localhost)"
