@@ -416,9 +416,30 @@ ensure_mnt_writable() {
 # =====================================================================
 # 3. Chọn Ubuntu, tải ISO từ Singapore mirror, tạo disk.img Raw 450GB
 # =====================================================================
-# Đọc định dạng thật của file bằng qemu-img (để kiểm tra disk.img là Raw).
+# Đọc định dạng thật của image bằng qemu-img.
+# Lỗi "không nhận diện được Raw" thường do qemu-img info bị khoá file
+# (Failed to get shared "write" lock) khi file đang được tiến trình khác mở,
+# khiến JSON rỗng và hàm cũ trả về chuỗi rỗng dù ruột thật vẫn là raw.
+# Cách sửa: thử --force-share trước (đọc được cả khi file đang mở), nếu vẫn
+# rỗng thì nhận diện dự phòng bằng magic bytes của qcow2 (4 byte đầu là
+# "QFI\xfb" = hex 514649fb): file hợp lệ không có magic qcow2 thì ruột là raw.
 detect_image_format() {
-    qemu-img info --output=json "$1" 2>/dev/null | grep -o '"format": *"[^"]*"' | head -n 1 | cut -d'"' -f4 || true
+    local fmt=""
+    fmt=$(qemu-img info --force-share --output=json "$1" 2>/dev/null | grep -o '"format": *"[^"]*"' | head -n 1 | cut -d'"' -f4 || true)
+    if [ -z "$fmt" ]; then
+        fmt=$(qemu-img info --output=json "$1" 2>/dev/null | grep -o '"format": *"[^"]*"' | head -n 1 | cut -d'"' -f4 || true)
+    fi
+    if [ -z "$fmt" ] && [ -f "$1" ] && [ -r "$1" ]; then
+        local magic=""
+        magic=$(head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        if [ -n "$magic" ]; then
+            case "$magic" in
+                514649fb) fmt="qcow2" ;;
+                *) fmt="raw" ;;
+            esac
+        fi
+    fi
+    printf '%s' "$fmt"
 }
 
 # Tải file về đúng tên đích, có resume khi tải dở.
